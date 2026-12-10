@@ -199,33 +199,43 @@ def meta(p):
 
 WIN = sys.platform == 'win32'
 
-def k32():
-    # Windows' own calls, for what os.kill and ps do elsewhere. A handle is a pointer: its type is set, or it is cut.
-    import ctypes as c
-    k = c.WinDLL('kernel32', use_last_error=True)
-    k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = c.c_void_p
-    k.CloseHandle.argtypes = (c.c_void_p,)
-    k.GetExitCodeProcess.argtypes = (c.c_void_p, c.POINTER(c.c_ulong))
-    k.GetProcessTimes.argtypes = (c.c_void_p,) + (c.POINTER(c.c_ulonglong),) * 4
-    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = (c.c_void_p, c.c_void_p)
-    return c, k
+K32 = []
 
-def alive(pid):
-    # os.kill would end the process on Windows, so there the process is opened and asked for its exit code (259 is
-    # STILL_ACTIVE); one we may not open is someone's, so alive, and one that cannot be asked counts as alive too.
+def k32():
+    # Windows' own calls, for what os.kill and ps do elsewhere, bound once. A handle is a pointer: its type is set, or
+    # it is cut.
+    if not K32:
+        import ctypes as c
+        k = c.WinDLL('kernel32', use_last_error=True)
+        k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = c.c_void_p
+        k.OpenProcess.argtypes = (c.c_ulong, c.c_int, c.c_ulong)
+        k.CloseHandle.argtypes = (c.c_void_p,)
+        k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = (c.c_void_p, c.c_ulong), c.c_ulong
+        k.GetProcessTimes.argtypes = (c.c_void_p,) + (c.POINTER(c.c_ulonglong),) * 4
+        k.Process32FirstW.argtypes = k.Process32NextW.argtypes = (c.c_void_p, c.c_void_p)
+        K32[:] = c, k
+    return K32
+
+def alive(pid, start=None):
+    # os.kill would end the process on Windows, so there the process is opened and asked whether it still runs (a
+    # wait that times out at once), and, as Windows soon gives a dead process's id to another, whether it began when
+    # the record says (a number there). One we may not open is someone's, so alive, and so is one that cannot be asked.
     if WIN:
-        if not isinstance(pid, int):
+        if not isinstance(pid, int) or not 0 < pid < 2 ** 32:
             return False
         try:
             c, k = k32()
-            h = k.OpenProcess(0x1000, False, pid)
+            h = k.OpenProcess(0x101000, False, pid)
             if not h:
                 return c.get_last_error() == 5
-            code = c.c_ulong()
-            ok = k.GetExitCodeProcess(h, c.byref(code))
-            k.CloseHandle(h)
-            return not ok or code.value == 259
-        except (OSError, ValueError, AttributeError):
+            try:
+                if k.WaitForSingleObject(h, 0) != 0x102:
+                    return False
+                t, was = [c.c_ulonglong() for _ in range(4)], str(start or '').strip()
+                return not was.isdigit() or not k.GetProcessTimes(h, *map(c.byref, t)) or str(t[0].value) == was
+            finally:
+                k.CloseHandle(h)
+        except Exception:
             return True
     try:
         os.kill(pid, 0)
@@ -256,7 +266,7 @@ def repo(cwd):
 def remote(recs):
     # The chats claude remote-control holds open: their journals go quiet between turns, so only the process records
     # say they are alive. Desktop chats with Remote Control on carry a hostSessionId.
-    return {d['sessionId'] for d in recs if d.get('sessionId') and d.get('bridgeSessionId') and not d.get('hostSessionId') and alive(d.get('pid'))}
+    return {d['sessionId'] for d in recs if d.get('sessionId') and d.get('bridgeSessionId') and not d.get('hostSessionId') and alive(d.get('pid'), d.get('procStart'))}
 
 def ptable():
     # Every process's parent and when it began, as the records name it: ps's words, read in UTC, and on Windows the
@@ -310,22 +320,25 @@ def launched(recs):
     # it, when the process right under that chat began: the shell of the Bash call, which is how the mod tells which
     # command started it], those whose record says they are at work (a headless run's journal goes quiet through a
     # long tool call).
-    kids = [d for d in recs if d.get('sessionId') and not d.get('hostSessionId') and alive(d.get('pid'))]
+    kids = [d for d in recs if d.get('sessionId') and not d.get('hostSessionId') and alive(d.get('pid'), d.get('procStart'))]
     if not kids:
         return {}, set()
     try:
         up, began = ptable()
-    except (OSError, ValueError, AttributeError):
+    except Exception:
         return {}, set()
     def same(d):
         # A record outlives a chat that was killed, and its process id goes to another process in time: the record
-        # names when its own began, in ps's words or as Windows counts it. One that names none, or otherwise, is believed.
+        # names when its own began, in ps's words, or on Windows as it counts it. One that names none, or otherwise, is
+        # believed.
         was = ' '.join(str(d.get('procStart') or '').split())
-        return not re.match(r'[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ [\d:]{8} \d{4}$|\d+$', was) or was == began.get(d.get('pid'))
+        return not re.match(r'\d+$' if WIN else r'[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ [\d:]{8} \d{4}$', was) or was == began.get(d.get('pid'))
     def newer(p, q):
         # Windows keeps a dead parent's id in its children, and gives that id to the next process: a parent is never
-        # younger than its child. ps's words do not compare, and its parents are always the live ones.
-        return WIN and int(began.get(p) or 0) > int(began.get(q) or 0)
+        # younger than its child. ps's words do not compare, and its parents are always the live ones. A process that
+        # would not be asked has no start, and tells nothing.
+        a, b = began.get(p), began.get(q)
+        return WIN and bool(a and b) and int(a) > int(b)
     kids = [d for d in kids if same(d)]
     chat = {d['pid']: d['sessionId'] for d in recs if d.get('sessionId') and isinstance(d.get('pid'), int) and same(d)}
     links = {}
@@ -354,7 +367,7 @@ if mode == 'ended':
     # before then is over, told or not (a resumed chat, a restarted app). quit is the journal's last word before it.
     began, quit = 0, None
     for d in (side(q) or {} for q in files(H + '/.claude/sessions/*.json')):
-        if extra and d.get('sessionId') == os.path.basename(extra[0])[:-6] and alive(d.get('pid')) and isinstance(d.get('startedAt'), (int, float)):
+        if extra and d.get('sessionId') == os.path.basename(extra[0])[:-6] and alive(d.get('pid'), d.get('procStart')) and isinstance(d.get('startedAt'), (int, float)):
             began = max(began, d['startedAt'] / 1000)
     for p in journals:
         # A fork's journal opens with the lines of the chat it came from: that chat's commands are not this one's.
@@ -480,7 +493,7 @@ if mode == 'all':
     held = remote(procs)
     links, busy = launched(procs)
     # Every chat whose process lives, Desktop's too: a started chat with none has ended, whatever its journal's age.
-    living = {d['sessionId'] for d in procs if d.get('sessionId') and alive(d.get('pid'))}
+    living = {d['sessionId'] for d in procs if d.get('sessionId') and alive(d.get('pid'), d.get('procStart'))}
     # Who started whom, kept a day past the child's end: its process is gone then, and a finished run stays under the
     # chat that started it. The previous scan carries it in: chat → [the chat above it, when last seen alive, when the
     # shell that started it began].

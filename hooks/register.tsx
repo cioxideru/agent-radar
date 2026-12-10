@@ -90,8 +90,10 @@ let os: 'mac' | 'linux' | 'win' = 'mac'
 export const winPath = (p: string) => (/^[a-z][a-z0-9+.-]+:/i.test(p) ? p : p.replace(/\//g, '\\'))
 const opener = (target: string) =>
   os === 'mac' ? ['open', target] : os === 'win' ? ['rundll32', 'url.dll,FileProtocolHandler', winPath(target)] : ['xdg-open', target]
+// Explorer wants /select,<path> as one word, which quoting splits where the path has a space: there the folder opens.
 const reveal = (file: string) =>
-  os === 'mac' ? ['open', '-R', file] : os === 'win' ? ['explorer', '/select,' + winPath(file)] : opener(file.replace(/[\\/][^\\/]*$/, ''))
+  os === 'mac' ? ['open', '-R', file]
+    : os === 'win' && !/\s/.test(file) ? ['explorer', '/select,' + winPath(file)] : opener(file.replace(/[\\/][^\\/]*$/, ''))
 // Explorer answers 1 even when it did what it was asked.
 const wentWell = (argv: string[], code: number) => code === 0 || (argv[0] === 'explorer' && code === 1)
 let sessionId = ''
@@ -224,17 +226,17 @@ const blank = (id: string, now: number): Agent => ({
 // stdin ahead of the previous scan, a NUL between them, and the -c line only splits them and runs it.
 export const BOOT = "import io,sys;b=sys.stdin.buffer.read();i=b.index(bytes(1));sys.stdin=io.TextIOWrapper(io.BytesIO(b[i+1:]),'utf-8');exec(compile(b[:i],'scan.py','exec'))"
 // Windows may have only the py launcher, or a python that is the Store's stub (it answers 9009): the first that runs
-// is kept for the load.
-let python: string[] | undefined
+// is kept for the load, for the system it was found on: a scan asked for before the system is known must not settle it.
+let python: { os: typeof os; exe: string[] } | undefined
 async function py($: $, args: string[], stdin = '{}') {
   const cache = os === 'mac' ? ['-X', `pycache_prefix=${home}/Library/Caches/agent-radar`] : []
   const [code, input] = os === 'win' ? [BOOT, SCAN_PY + '\0' + stdin] : [SCAN_PY, stdin]
-  const tries = python ? [python] : os === 'win' ? [['python'], ['py', '-3']] : [['python3']]
+  const tries = python?.os === os ? [python.exe] : os === 'win' ? [['python'], ['py', '-3']] : [['python3']]
   for (const [n, exe] of tries.entries()) {
     const r = await $.process.run([...exe, '-I', '-S', ...cache, '-c', code, ...args], { timeoutMs: 20000, stdin: input })
       .catch(err => (n < tries.length - 1 ? undefined : Promise.reject(err)))
     if (!r || (r.exitCode === 9009 && n < tries.length - 1)) continue
-    python = exe
+    if (r.exitCode !== 9009) python = { os, exe }
     return r.exitCode === 0 ? JSON.parse(r.stdout) : undefined
   }
 }
@@ -736,8 +738,10 @@ export const register: Register = (on, options) => {
   t = STRINGS[(options.language as Lang) in STRINGS ? (options.language as Lang) : 'en']
   on('session.start', async ($, e, next) => {
     root = await $.session.cwd()
-    // Windows names it C:\Users\…; the paths the mod builds take / like the scanner's.
-    home = ((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '').replace(/\\/g, '/')
+    // On Windows Claude Code and the scanner both go by USERPROFILE, whatever HOME says, and name it C:\Users\…; the
+    // paths the mod builds take / like the scanner's.
+    const [h, u] = [await $.env.get('HOME'), await $.env.get('USERPROFILE')]
+    home = (((await $.env.get('OS')) === 'Windows_NT' ? u ?? h : h ?? u) ?? '').replace(/\\/g, '/')
     sessionId = await $.session.id()
     const now = Date.now()
     await upsert($, 'main', { project: projectOf(root) }, { ...blank('main', now), title: t.mainSession, how: t.claudeSession, status: 'idle', cwd: root, sid: sessionId, journal: journalOf(root, sessionId) })

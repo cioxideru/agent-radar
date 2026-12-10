@@ -520,9 +520,11 @@ function session(on: On) {
     line: undefined as string | undefined,
     uname: 'Darwin',
     env: { HOME: '/h' } as Record<string, string>,
-    // Programs this machine lacks, and the -c line of the last scan.
+    // Programs this machine lacks, the -c line of the last scan, every command run, and what went to the clipboard.
     missing: [] as string[],
     code: '',
+    argvs: [] as string[][],
+    copied: [] as string[],
   }
   // On Windows the engine hands the hooks a resolved path (C:\h\...); the fake disk keeps the paths the mod asked for.
   const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
@@ -538,6 +540,7 @@ function session(on: On) {
   on('session.surfaces', () => ({ value: world.surfaces }) as never)
   on('agent.list', () => ({ value: [] }))
   on('env.get', (_, e) => ({ value: world.env[e.name] }) as never)
+  on('ui.copy', (_, e) => { world.copied.push((e as { text: string }).text); return { value: { isCopied: true } } as never })
   on('fs.read', () => ({ value: '{"version":"1"}' }) as never)
   on('store.get', (_, e) => { world.gets[e.key] = (world.gets[e.key] ?? 0) + 1; return { value: world.store[e.key] } })
   on('store.set', (_, e) => { world.store[e.key] = e.value; return { value: undefined } as never })
@@ -556,6 +559,7 @@ function session(on: On) {
     const argv = (e as { argv: string[] }).argv
     if (argv[0] === 'uname') return { value: { exitCode: 0, stdout: world.uname, stderr: '' } } as never
     const code = argv.indexOf('-c')
+    world.argvs.push(argv)
     if (world.missing.includes(argv[0]!)) throw new Error('ENOENT')
     world.code = argv[code + 1]!
     world.flags = argv.slice(1, code)
@@ -912,6 +916,30 @@ test('on Windows the script comes in on stdin ahead of the last scan, the comman
   expect(typeof JSON.parse(input.slice(input.indexOf('\0') + 1))).toBe('object')
   // The journal the mod names takes / like the scanner's paths.
   expect(w.runs.find(r => r[0] === 'ended')?.[2]).toBe(`C:/Users/u/.claude/projects/-x-Proj/${SID}.jsonl`)
+})
+
+test("on Windows Logs selects the journal in Explorer under USERPROFILE, Folder takes Windows' separators, and CLI opens Windows Terminal or copies PowerShell's words", async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  // HOME set elsewhere, as MSYS or a roaming profile may: Claude Code keeps its journals under USERPROFILE.
+  w.env = { OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\u', HOME: 'H:\\' }
+  await $.session.start(START)
+  await clock.advance(3000)
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  const press = async (label: RegExp) => {
+    await ui.press({ key: ((await ui.find({ type: 'Button', text: label } as never)) as { key: string }).key })
+    await clock.advance(0)
+  }
+  await press(/Logs/)
+  expect(w.argvs.at(-1)).toEqual(['explorer', `/select,C:\\Users\\u\\.claude\\projects\\-x-Proj\\${SID}.jsonl`])
+  await press(/Folder/)
+  expect(w.argvs.at(-1)).toEqual(['rundll32', 'url.dll,FileProtocolHandler', '\\x\\Proj'])
+  await press(/CLI/)
+  expect(w.argvs.at(-1)).toEqual(['wt', '-d', '\\x\\Proj', 'powershell', '-NoExit', '-Command', `claude --resume '${SID}'`])
+  w.missing = ['wt']
+  await press(/CLI/)
+  expect(w.copied.at(-1)).toBe(`cd '/x/Proj'; claude --resume '${SID}'`)
+  await ui.unmount()
 })
 
 test("what the scan said of Desktop's records stays with this chat, for the next scan and out of the store", async ($, on) => {
