@@ -199,21 +199,35 @@ def meta(p):
     # A subagent's record beside its journal: description, agent type, request shape, its parent agent when nested.
     return side(p[:-6] + '.meta.json')
 
+WIN = sys.platform == 'win32'
+
+def k32():
+    # Windows' own calls, for what os.kill and ps do elsewhere. A handle is a pointer: its type is set, or it is cut.
+    import ctypes as c
+    k = c.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = c.c_void_p
+    k.CloseHandle.argtypes = (c.c_void_p,)
+    k.GetExitCodeProcess.argtypes = (c.c_void_p, c.POINTER(c.c_ulong))
+    k.GetProcessTimes.argtypes = (c.c_void_p,) + (c.POINTER(c.c_ulonglong),) * 4
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = (c.c_void_p, c.c_void_p)
+    return c, k
+
 def alive(pid):
     # os.kill would end the process on Windows, so there the process is opened and asked for its exit code (259 is
     # STILL_ACTIVE); one we may not open is someone's, so alive, and one that cannot be asked counts as alive too.
-    if sys.platform == 'win32':
+    if WIN:
+        if not isinstance(pid, int):
+            return False
         try:
-            import ctypes
-            k = ctypes.windll.kernel32
-            h = k.OpenProcess(0x1000, False, int(pid))
+            c, k = k32()
+            h = k.OpenProcess(0x1000, False, pid)
             if not h:
-                return k.GetLastError() == 5
-            code = ctypes.c_ulong()
-            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+                return c.get_last_error() == 5
+            code = c.c_ulong()
+            ok = k.GetExitCodeProcess(h, c.byref(code))
             k.CloseHandle(h)
             return not ok or code.value == 259
-        except (OSError, TypeError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError):
             return True
     try:
         os.kill(pid, 0)
@@ -246,6 +260,51 @@ def remote(recs):
     # say they are alive. Desktop chats with Remote Control on carry a hostSessionId.
     return {d['sessionId'] for d in recs if d.get('sessionId') and d.get('bridgeSessionId') and not d.get('hostSessionId') and alive(d.get('pid'))}
 
+def ptable():
+    # Every process's parent and when it began, as the records name it: ps's words, read in UTC, and on Windows the
+    # creation time Windows gives, in 100 ns steps since 1601, written as a number.
+    up, began = {}, {}
+    if not WIN:
+        import subprocess
+        try:
+            table = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,lstart='], capture_output=True, text=True, timeout=5,
+                                   env=dict(os.environ, TZ='UTC', LC_ALL='C')).stdout
+        except subprocess.SubprocessError:
+            table = ''
+        for f in (l.split() for l in table.splitlines()):
+            if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+                up[int(f[0])], began[int(f[0])] = int(f[1]), ' '.join(f[2:])
+        return up, began
+    c, k = k32()
+    class E(c.Structure):
+        _fields_ = [('size', c.c_ulong), ('use', c.c_ulong), ('pid', c.c_ulong), ('heap', c.c_size_t), ('mod', c.c_ulong),
+                    ('threads', c.c_ulong), ('ppid', c.c_ulong), ('pri', c.c_long), ('flags', c.c_ulong), ('exe', c.c_wchar * 260)]
+    e, snap = E(), k.CreateToolhelp32Snapshot(2, 0)
+    e.size = c.sizeof(E)
+    ok = k.Process32FirstW(snap, c.byref(e))
+    while ok:
+        up[e.pid] = e.ppid
+        ok = k.Process32NextW(snap, c.byref(e))
+    k.CloseHandle(snap)
+    t = [c.c_ulonglong() for _ in range(4)]
+    for p in up:
+        h = k.OpenProcess(0x1000, False, p)
+        if h:
+            if k.GetProcessTimes(h, *map(c.byref, t)):
+                began[p] = str(t[0].value)
+            k.CloseHandle(h)
+    return up, began
+
+def secs(s):
+    # A start in seconds since 1970, from either way of naming it.
+    if s.isdigit():
+        return int(s) // 10 ** 7 - 11644473600
+    import calendar
+    try:
+        return calendar.timegm(time.strptime(s, '%a %b %d %H:%M:%S %Y'))
+    except ValueError:
+        return None
+
 def launched(recs):
     # The chats another chat's shell started (a launcher script, a claude -p in a Bash call): such a chat's process
     # descends from the other's, through the shell and whatever ran in it. Desktop's own chats (hostSessionId) never
@@ -254,38 +313,34 @@ def launched(recs):
     # command started it], those whose record says they are at work (a headless run's journal goes quiet through a
     # long tool call).
     kids = [d for d in recs if d.get('sessionId') and not d.get('hostSessionId') and alive(d.get('pid'))]
-    if not kids or sys.platform == 'win32':
+    if not kids:
         return {}, set()
     try:
-        import subprocess, calendar
-        table = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,lstart='], capture_output=True, text=True, timeout=5,
-                               env=dict(os.environ, TZ='UTC', LC_ALL='C')).stdout
-    except (OSError, ValueError, subprocess.SubprocessError):
+        up, began = ptable()
+    except (OSError, ValueError, AttributeError):
         return {}, set()
-    up, began = {}, {}
-    for f in (l.split() for l in table.splitlines()):
-        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
-            up[int(f[0])], began[int(f[0])] = int(f[1]), ' '.join(f[2:])
     def same(d):
         # A record outlives a chat that was killed, and its process id goes to another process in time: the record
-        # names when its own began, in the words ps has for it. One that names none, or in other words, is believed.
+        # names when its own began, in ps's words or as Windows counts it. One that names none, or otherwise, is believed.
         was = ' '.join(str(d.get('procStart') or '').split())
-        return not re.match(r'[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ [\d:]{8} \d{4}$', was) or was == began.get(d.get('pid'))
+        return not re.match(r'[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ [\d:]{8} \d{4}$|\d+$', was) or was == began.get(d.get('pid'))
+    def newer(p, q):
+        # Windows keeps a dead parent's id in its children, and gives that id to the next process: a parent is never
+        # younger than its child. ps's words do not compare, and its parents are always the live ones.
+        return WIN and int(began.get(p) or 0) > int(began.get(q) or 0)
     kids = [d for d in kids if same(d)]
     chat = {d['pid']: d['sessionId'] for d in recs if d.get('sessionId') and isinstance(d.get('pid'), int) and same(d)}
     links = {}
     for d in kids:
         p, under = up.get(d['pid']), d['pid']
         for _ in range(16):
+            if newer(p, under):
+                p = None
             if not p or p == 1 or p in chat:
                 break
             p, under = up.get(p), p
         if p in chat and p != d['pid']:
-            try:
-                at = calendar.timegm(time.strptime(began.get(under, ''), '%a %b %d %H:%M:%S %Y'))
-            except ValueError:
-                at = None
-            links[d['sessionId']] = [chat[p], at]
+            links[d['sessionId']] = [chat[p], secs(began.get(under, ''))]
     return links, {d['sessionId'] for d in kids if d['sessionId'] in links and d.get('status') == 'busy'}
 
 # Background tasks this journal was told have ended, by the tool call that started them, and the background shell

@@ -85,10 +85,15 @@ const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MAR
 let home = ''
 // The system this runs on, read at session start; macOS has the Claude Desktop links and Terminal.
 let os: 'mac' | 'linux' | 'win' = 'mac'
-// The system's handler for a URL, folder or file; a file's folder where "show in Finder" has no equivalent.
+// The system's handler for a URL, folder or file; a file's folder where "show in Finder" has no equivalent. Windows
+// wants its own separators in a path (the scanner's use /), and Explorer's /select is its "show in Finder".
+export const winPath = (p: string) => (/^[a-z][a-z0-9+.-]+:/i.test(p) ? p : p.replace(/\//g, '\\'))
 const opener = (target: string) =>
-  os === 'mac' ? ['open', target] : os === 'win' ? ['rundll32', 'url.dll,FileProtocolHandler', target] : ['xdg-open', target]
-const reveal = (file: string) => (os === 'mac' ? ['open', '-R', file] : opener(file.replace(/[\\/][^\\/]*$/, '')))
+  os === 'mac' ? ['open', target] : os === 'win' ? ['rundll32', 'url.dll,FileProtocolHandler', winPath(target)] : ['xdg-open', target]
+const reveal = (file: string) =>
+  os === 'mac' ? ['open', '-R', file] : os === 'win' ? ['explorer', '/select,' + winPath(file)] : opener(file.replace(/[\\/][^\\/]*$/, ''))
+// Explorer answers 1 even when it did what it was asked.
+const wentWell = (argv: string[], code: number) => code === 0 || (argv[0] === 'explorer' && code === 1)
 let sessionId = ''
 // The installed version for the pane's title, read once from the plugin's own plugin.json.
 let version: string | undefined
@@ -152,6 +157,8 @@ export const handoffUrl = (cwd: string, title: string, journal: string) =>
   `claude://code/new?folder=${enc(cwd)}&q=${enc(t.handoffPrompt(title, journal))}&source=agent-radar`
 // Quoting for a shell word inside an AppleScript string.
 export const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+// The same for PowerShell, where a quote inside single quotes is doubled.
+export const psq = (s: string) => `'${s.replace(/'/g, "''")}'`
 export const asq = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 
 // A folder's last name, through a worktree to its project; a trailing separator (some journals write one) is not a name.
@@ -213,10 +220,23 @@ const blank = (id: string, now: number): Agent => ({
 // Apple's Python keeps its bytecode in a folder of the user's, and -I turns that off: its library has none and is
 // read-only, so every start compiled 34 modules from source, half of what a scan costs. This flag brings it back in a
 // folder of the mod's own. Any other Python just keeps a copy there, and one it cannot write leaves things as they were.
+// Windows takes a command line of at most 32767 characters, and the script is most of that: there it comes in on
+// stdin ahead of the previous scan, a NUL between them, and the -c line only splits them and runs it.
+export const BOOT = "import io,sys;b=sys.stdin.buffer.read();i=b.index(bytes(1));sys.stdin=io.TextIOWrapper(io.BytesIO(b[i+1:]),'utf-8');exec(compile(b[:i],'scan.py','exec'))"
+// Windows may have only the py launcher, or a python that is the Store's stub (it answers 9009): the first that runs
+// is kept for the load.
+let python: string[] | undefined
 async function py($: $, args: string[], stdin = '{}') {
   const cache = os === 'mac' ? ['-X', `pycache_prefix=${home}/Library/Caches/agent-radar`] : []
-  const r = await $.process.run([os === 'win' ? 'python' : 'python3', '-I', '-S', ...cache, '-c', SCAN_PY, ...args], { timeoutMs: 20000, stdin })
-  return r.exitCode === 0 ? JSON.parse(r.stdout) : undefined
+  const [code, input] = os === 'win' ? [BOOT, SCAN_PY + '\0' + stdin] : [SCAN_PY, stdin]
+  const tries = python ? [python] : os === 'win' ? [['python'], ['py', '-3']] : [['python3']]
+  for (const [n, exe] of tries.entries()) {
+    const r = await $.process.run([...exe, '-I', '-S', ...cache, '-c', code, ...args], { timeoutMs: 20000, stdin: input })
+      .catch(err => (n < tries.length - 1 ? undefined : Promise.reject(err)))
+    if (!r || (r.exitCode === 9009 && n < tries.length - 1)) continue
+    python = exe
+    return r.exitCode === 0 ? JSON.parse(r.stdout) : undefined
+  }
 }
 // 'codex:<id>' adds the Desktop sessions that session started. `last`, the previous scan, goes in on stdin: a journal
 // unchanged since (same mtime and size) is taken from it unread, and so is a Desktop record by the `records` kept here.
@@ -240,7 +260,12 @@ const openBg = (a: Agent) => a.id.startsWith('cx:') && !a.rollout && a.how.endsW
 // A row read from a journal on disk rather than kept by this session's hooks.
 const scanned = (a: Agent) => a.family === 'claude' && a.id === a.journal
 
-const inRoot = (cwd = '') => cwd === root || cwd.startsWith(root + '/') || cwd.startsWith(root + '\\')
+// Windows paths are one in either separator and either case (c:\ and C:/ alike).
+const pathKey = (p: string) => (os === 'win' ? p.replace(/\//g, '\\').toLowerCase() : p)
+const inRoot = (cwd = '') => {
+  const [c, r] = [pathKey(cwd), pathKey(root)]
+  return c === r || c.startsWith(r + '/') || c.startsWith(r + '\\')
+}
 const codexStatus = (r: Rec, now: number) =>
   (r.started ?? 0) > 0 && (r.done ?? 0) >= (r.started ?? 0) ? 'completed' : now - r.mtime < 60e3 ? 'running' : 'idle'
 
@@ -711,7 +736,8 @@ export const register: Register = (on, options) => {
   t = STRINGS[(options.language as Lang) in STRINGS ? (options.language as Lang) : 'en']
   on('session.start', async ($, e, next) => {
     root = await $.session.cwd()
-    home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+    // Windows names it C:\Users\…; the paths the mod builds take / like the scanner's.
+    home = ((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '').replace(/\\/g, '/')
     sessionId = await $.session.id()
     const now = Date.now()
     await upsert($, 'main', { project: projectOf(root) }, { ...blank('main', now), title: t.mainSession, how: t.claudeSession, status: 'idle', cwd: root, sid: sessionId, journal: journalOf(root, sessionId) })
@@ -1226,7 +1252,7 @@ export const register: Register = (on, options) => {
     // its tools, Claude Desktop sessions through the app's links, Codex through the shell.
     const say = (note: string) => update($, viewA, v => ({ ...v, note, confirm: undefined }))
     const run = (argv: string[], done: string) =>
-      void $.process.run(argv).then(r => say(r.exitCode === 0 ? done : t.failed + (r.stderr || r.exitCode).toString().slice(0, 200)), () => say(t.cannotRun + argv[0]))
+      void $.process.run(argv).then(r => say(wentWell(argv, r.exitCode) ? done : t.failed + (r.stderr || r.exitCode).toString().slice(0, 200)), () => say(t.cannotRun + argv[0]))
     // A refused or failed call says why; one that went through runs `then` too.
     const tool = (args: Parameters<typeof $.tool.call>[0], done: string, then?: () => Promise<unknown>) =>
       void $.tool.call(args).then(r => {
@@ -1237,9 +1263,15 @@ export const register: Register = (on, options) => {
     const copy = (text: string, what: string) =>
       void $.ui.copy({ text, surface: e.surface }).then(r => say(r.isCopied ? t.copied(what) : t.noClipboard))
     // Terminal.app on macOS; elsewhere terminals differ too much to drive, so the command goes to the clipboard.
-    const terminal = (cwd: string, cmd: string, done: string) => os === 'mac'
-      ? run(['osascript', '-e', `tell application "Terminal" to do script "${asq(`cd ${shq(cwd)} && ${cmd}`)}"`, '-e', 'tell application "Terminal" to activate'], done)
-      : copy(`cd ${shq(cwd)}${os === 'win' ? ';' : ' &&'} ${cmd}`, t.launchWhat)
+    // On Windows, Windows Terminal where it is installed, with PowerShell in it; the clipboard gets PowerShell's words.
+    const terminal = (cwd: string, cmd: string, done: string) => {
+      if (os === 'mac')
+        return run(['osascript', '-e', `tell application "Terminal" to do script "${asq(`cd ${shq(cwd)} && ${cmd}`)}"`, '-e', 'tell application "Terminal" to activate'], done)
+      const typed = os === 'win' ? `cd ${psq(cwd)}; ${cmd}` : `cd ${shq(cwd)} && ${cmd}`
+      if (os !== 'win') return copy(typed, t.launchWhat)
+      void $.process.run(['wt', '-d', winPath(cwd), 'powershell', '-NoExit', '-Command', cmd])
+        .then(r => (r.exitCode === 0 ? say(done) : copy(typed, t.launchWhat)), () => copy(typed, t.launchWhat))
+    }
     // One colored glyph and one word per action.
     const btn = (key: string, icon: string, word: string, color: string, onPress: () => void, primary?: boolean) => (
       <Button key={key + sel?.id.slice(-32)} variant={primary ? 'primary' : undefined} onPress={onPress}>
