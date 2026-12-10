@@ -16,7 +16,7 @@ def write(path, lines, mtime):
 
 
 def scan(home, *args, stdin='{}', cwd=None):
-    r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'scan.py'), *args], input=stdin, capture_output=True, text=True, env={**os.environ, 'HOME': home}, cwd=cwd)
+    r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'scan.py'), *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming'}, cwd=cwd)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -26,6 +26,7 @@ def iso(t):
 
 
 with tempfile.TemporaryDirectory() as home:
+    home = home.replace(os.sep, '/')  # the scanner's paths use / on every system
     P = home + '/.claude/projects/-x-Proj/'
     user = {'type': 'user', 'cwd': '/x/Proj', 'timestamp': iso(OLD - 60), 'message': {'role': 'user', 'content': 'start'}}
     reply = {'type': 'assistant', 'cwd': '/x/Proj', 'timestamp': iso(OLD - 50), 'entrypoint': 'cli',
@@ -105,7 +106,7 @@ with tempfile.TemporaryDirectory() as home:
     assert one['dirs'] == [home + '/.codex/sessions/' + d for d in sorted({day, (datetime.date.today() - datetime.timedelta(days=1)).strftime('%Y/%m/%d')})], one['dirs']
 
     # A live session's Desktop title and the folder its record lies in, whether or not its journal is listed.
-    A = home + ('/Library/Application Support' if sys.platform == 'darwin' else '/.config') + '/Claude/claude-code-sessions/a/b/'
+    A = home + {'darwin': '/Library/Application Support', 'win32': '/AppData/Roaming'}.get(sys.platform, '/.config') + '/Claude/claude-code-sessions/a/b/'
     os.makedirs(A)
     json.dump({'sessionId': 'local_1', 'cliSessionId': 'S2', 'title': 'Quiet chat', 'cwd': '/x/Proj'}, open(A + 'local_1.json', 'w'))
     json.dump({'sessionId': 'local_2', 'cliSessionId': 'S9', 'title': 'Not running', 'cwd': '/x/Proj'}, open(A + 'local_2.json', 'w'))
@@ -140,7 +141,7 @@ with tempfile.TemporaryDirectory() as home:
 
     # A worktree outside .claude/worktrees belongs to its repository, found from a folder inside it; a plain repository
     # and a folder in no repository are their own projects.
-    W = os.path.realpath(home) + '/work'  # the folder Python finds itself in, /private/var on macOS
+    W = os.path.realpath(home).replace(os.sep, '/') + '/work'  # the folder Python finds itself in, /private/var on macOS
     os.makedirs(home + '/work/Repo/.git/worktrees/feat')
     os.makedirs(home + '/work/wt/feat/src')
     open(home + '/work/wt/feat/.git', 'w').write('gitdir: ../../Repo/.git/worktrees/feat\n')

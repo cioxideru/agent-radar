@@ -10,7 +10,7 @@ H = os.path.expanduser('~').replace(os.sep, '/')
 # The last scan's rows, by path, from stdin: a journal unchanged since (same mtime and size) is taken from it unread.
 cache, last = {}, {}
 try:
-    last = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    last = json.loads(sys.stdin.buffer.read().decode('utf-8', 'replace') or '{}') if not sys.stdin.isatty() else {}
     cache = {r['path']: r for k in ('codex', 'claude') for r in (last.get(k) or [])}
 except (ValueError, OSError, AttributeError):
     pass
@@ -66,7 +66,7 @@ def load(l):
 def codex(p, mt):
     r = {'path': p, 'mtime': mt * 1000, 'tokIn': 0, 'tokOut': 0, 'started': 0, 'done': 0}
     tools, pts, prev = {}, [], 0
-    with open(p, errors='replace') as f:
+    with open(p, encoding='utf-8', errors='replace') as f:
         for l in f:
             head = l[:160]
             if '"session_meta"' in head:
@@ -119,7 +119,7 @@ def claude(p, mt):
     # of its subagents' journals, whose lines still name the chat they were written in. Those lines are that chat's:
     # counted here they would give the fork its start, its tokens and its agents over again.
     mine, own, lent = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"', 0, 0
-    with open(p, errors='replace') as f:
+    with open(p, encoding='utf-8', errors='replace') as f:
         for l in f:
             if '"sessionId":"' in l and mine not in l:
                 lent += 1
@@ -191,7 +191,7 @@ def claude(p, mt):
 
 def side(p):
     try:
-        return load(open(p, errors='replace').read())
+        return load(open(p, encoding='utf-8', errors='replace').read())
     except OSError:
         return None
 
@@ -200,9 +200,21 @@ def meta(p):
     return side(p[:-6] + '.meta.json')
 
 def alive(pid):
-    # os.kill would end the process on Windows, so there a leftover record counts as alive.
+    # os.kill would end the process on Windows, so there the process is opened and asked for its exit code (259 is
+    # STILL_ACTIVE); one we may not open is someone's, so alive, and one that cannot be asked counts as alive too.
     if sys.platform == 'win32':
-        return True
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return k.GetLastError() == 5
+            code = ctypes.c_ulong()
+            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+            k.CloseHandle(h)
+            return not ok or code.value == 259
+        except (OSError, TypeError, ValueError, AttributeError):
+            return True
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -221,7 +233,7 @@ def repo(cwd):
             return None
         if os.path.isfile(g):
             try:
-                to = open(g, errors='replace').read().strip().partition('gitdir:')[2].strip()
+                to = open(g, encoding='utf-8', errors='replace').read().strip().partition('gitdir:')[2].strip()
             except OSError:
                 return None
             m = re.match(r'(.*)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$', os.path.normpath(os.path.join(d, to)))
@@ -294,7 +306,7 @@ if mode == 'ended':
     for p in journals:
         # A fork's journal opens with the lines of the chat it came from: that chat's commands are not this one's.
         mine = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"'
-        for l in open(p, errors='replace'):
+        for l in open(p, encoding='utf-8', errors='replace'):
             if '"sessionId":"' in l and mine not in l:
                 continue
             if began and p == extra[0] and '"timestamp":"' in l[-4000:] + l[:4000]:
@@ -400,7 +412,7 @@ while want:
     out['codex'] += [parse(p, st, codex) for p, st in found.items()]
     want = {r['parent'] for r in out['codex'] if r.get('parent') and r['parent'] not in seen}
 try:
-    index = open(H + '/.codex/session_index.jsonl', errors='replace').read()
+    index = open(H + '/.codex/session_index.jsonl', encoding='utf-8', errors='replace').read()
 except OSError:
     index = ''
 for r in out['codex']:

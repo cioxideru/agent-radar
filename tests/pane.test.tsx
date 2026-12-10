@@ -518,6 +518,8 @@ function session(on: On) {
     line: undefined as string | undefined,
     uname: 'Darwin',
   }
+  // On Windows the engine hands the hooks a resolved path (C:\h\...); the fake disk keeps the paths the mod asked for.
+  const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
   const entry = (p: string) => ({ name: p.split('/').pop()!, kind: 'file', size: world.disk[p]![0], mtimeMs: world.disk[p]![1], isLink: false })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/x/Proj' }))
@@ -534,13 +536,13 @@ function session(on: On) {
   on('store.get', (_, e) => { world.gets[e.key] = (world.gets[e.key] ?? 0) + 1; return { value: world.store[e.key] } })
   on('store.set', (_, e) => { world.store[e.key] = e.value; return { value: undefined } as never })
   on('fs.list', (_, e) => {
-    const dir = (e as { path: string }).path
+    const dir = posix((e as { path: string }).path)
     world.lists++
     if (dir !== DAY) throw new Error('ENOENT')
     return { value: Object.keys(world.disk).filter(p => p.startsWith(dir + '/')).map(entry) } as never
   })
   on('fs.stat', (_, e) => {
-    const p = (e as { path: string }).path
+    const p = posix((e as { path: string }).path)
     if (!world.disk[p]) throw new Error('ENOENT')
     return { value: entry(p) } as never
   })
