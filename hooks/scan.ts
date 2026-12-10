@@ -115,13 +115,26 @@ def claude(p, mt):
     # launches: the codex exec Bash calls this journal made, kept with it so a cached journal still pairs its runs.
     r = {'path': p, 'mtime': mt * 1000, 'launches': []}
     usage, when, tools, turns = {}, {}, {}, 0
+    # A chat forked from another (a side question, a branch of the talk) starts as a copy of that chat's journal and
+    # of its subagents' journals, whose lines still name the chat they were written in. Those lines are that chat's:
+    # counted here they would give the fork its start, its tokens and its agents over again.
+    mine, own, lent = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"', 0, 0
     with open(p, errors='replace') as f:
         for l in f:
+            if '"sessionId":"' in l and mine not in l:
+                lent += 1
+                if 'cwd' not in r and '"cwd"' in l:
+                    r['cwd'] = load(l).get('cwd') or r.get('cwd')
+                    if not r['cwd']:
+                        del r['cwd']
+                continue
+            own += 1
             # The session's start and folder from its first lines, whatever kind they are: a session with no reply yet
             # still has a prompt with a cwd.
             if ('t0' not in r or 'cwd' not in r) and '"timestamp"' in l:
                 d = load(l)
-                if d.get('timestamp'):
+                # In a fork a line that names no chat (a file snapshot) may be a copied one: its time is not the start.
+                if d.get('timestamp') and (not lent or mine in l):
                     r.setdefault('t0', d['timestamp'])
                 if d.get('cwd'):
                     r.setdefault('cwd', d['cwd'])
@@ -166,6 +179,8 @@ def claude(p, mt):
     r['series'] = series([(when.get(k), u.get('output_tokens', 0)) for k, u in usage.items()])
     r['requests'], r['turns'] = len(usage), turns
     r['meta'] = meta(p)
+    # A subagent's journal with no line of its own chat is such a copy whole, and no agent of this chat.
+    r['copy'] = '/subagents/' in p and lent > 0 and not own
     # Remote Control leaves this file beside the journals of its chats, where it stays after they end.
     if os.path.exists(p[:-6] + '/ccr-tip.json'):
         r['entry'] = 'remote-control'
@@ -265,11 +280,28 @@ def launched(recs):
 # commands it ran (newest last), so a load picks up what ran before it.
 if mode == 'ended':
     done, at, bg = {}, {}, []
+    # task: a background task's id → the Bash call that started it; stops: the tasks a TaskStop call ended, which
+    # sends no notice of its own.
+    task, stops = {}, {}
     # The session's own journal and its subagents': a subagent's background commands are the session's too.
     journals = [q for j in extra for q in [j] + files(j[:-6] + '/subagents/agent-*.jsonl')]
+    # When this session's process began: a background command belongs to the process that started it, so one from
+    # before then is over, told or not (a resumed chat, a restarted app). quit is the journal's last word before it.
+    began, quit = 0, None
+    for d in (side(q) or {} for q in files(H + '/.claude/sessions/*.json')):
+        if extra and d.get('sessionId') == os.path.basename(extra[0])[:-6] and alive(d.get('pid')) and isinstance(d.get('startedAt'), (int, float)):
+            began = max(began, d['startedAt'] / 1000)
     for p in journals:
+        # A fork's journal opens with the lines of the chat it came from: that chat's commands are not this one's.
+        mine = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"'
         for l in open(p, errors='replace'):
-            if ('"run_in_background":true' in l or '"name":"Monitor"' in l) and '"type":"assistant"' in l:
+            if '"sessionId":"' in l and mine not in l:
+                continue
+            if began and p == extra[0] and '"timestamp":"' in l[-4000:] + l[:4000]:
+                m = re.search(r'"timestamp":"([^"]+)"', l[:4000]) or re.search(r'"timestamp":"([^"]+)"', l[-4000:])
+                if m and (iso(m.group(1)) or began) < began:
+                    quit = m.group(1)
+            if ('"run_in_background":true' in l or '"name":"Monitor"' in l or '"name":"TaskStop"' in l) and '"type":"assistant"' in l:
                 d = load(l)
                 for b in (d.get('message') or {}).get('content') or []:
                     if not (isinstance(b, dict) and b.get('type') == 'tool_use' and isinstance(b.get('input'), dict)):
@@ -280,6 +312,15 @@ if mode == 'ended':
                     elif b.get('name') == 'Monitor' and i.get('command'):
                         bg.append({'id': b.get('id'), 'cmd': i['command'], 'title': i.get('description'), 'ts': d.get('timestamp'),
                                    'timeout': min(int(i.get('timeout_ms') or 300000), 1800000)})
+                    elif b.get('name') == 'TaskStop' and i.get('task_id'):
+                        stops[i['task_id']] = d.get('timestamp')
+            if '"backgroundTaskId"' in l and '"type":"user"' in l:
+                d = load(l)
+                res = d.get('toolUseResult')
+                content = (d.get('message') or {}).get('content')
+                for b in content if isinstance(res, dict) and res.get('backgroundTaskId') and isinstance(content, list) else []:
+                    if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id'):
+                        task[res['backgroundTaskId']] = b['tool_use_id']
             if '<task-notification>' not in l or '"type":"assistant"' in l:
                 continue
             for n in re.findall(r'<task-notification>(.*?)</task-notification>', l):
@@ -287,9 +328,15 @@ if mode == 'ended':
                 if u and st:
                     done[u.group(1)] = st.group(1)
                     at[u.group(1)] = load(l).get('timestamp')
+    for t, ts in stops.items():
+        if task.get(t) and task[t] not in done:
+            done[task[t]], at[task[t]] = 'killed', ts
+    for b in bg:
+        if began and b['id'] not in done and (iso(b['ts']) or began) < began:
+            done[b['id']], at[b['id']] = 'killed', quit or b['ts']
     # And each journal read whole: the hooks count a session's tokens only from its process's start, so a resumed chat
     # would show what it spent since then; the journal holds them all.
-    recs = [claude(p, os.stat(p).st_mtime) for p in journals]
+    recs = [r for r in (claude(p, os.stat(p).st_mtime) for p in journals) if not r['copy']]
     print(json.dumps({'done': done, 'at': at, 'bg': bg, 'recs': recs}))
     sys.exit()
 
@@ -411,6 +458,7 @@ elif me:
             r = withDesk(parse(p, st, claude), desk)
             r['by'], r['busy'], r['up'], r['shellAt'] = me, False, False, (v + [None] * 3)[2]
             out['claude'].append(r)
+out['claude'] = [r for r in out['claude'] if not r.get('copy')]
 # A codex_exec rollout starts within two minutes of the Bash call that launched it.
 launches = [l for r in out['claude'] for l in r.get('launches') or []]
 for r in out['codex']:

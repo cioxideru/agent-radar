@@ -67,6 +67,19 @@ export const TERM_MARK =
   '<path d="M3.8 5L6.8 8L3.8 11" fill="none" stroke="#FAF6EF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
   '<path d="M8.6 11.1H12.2" stroke="#D97757" stroke-width="1.9" stroke-linecap="round"/>'
 
+// Our own watch mark, for a Monitor among the background commands: an open eye that keeps looking, drawn in the
+// pane's muted gray with no tile, as the plain commands' prompt is, and readable on light and dark panes alike.
+export const WATCH_MARK =
+  '<path d="M1.6 8C3.2 5.1 5.4 3.7 8 3.7S12.8 5.1 14.4 8C12.8 10.9 10.6 12.3 8 12.3S3.2 10.9 1.6 8Z" fill="none" stroke="#8a90a0" stroke-width="1.5" stroke-linejoin="round"/>' +
+  '<circle cx="8" cy="8" r="2.4" fill="#8a90a0"/><circle cx="8.9" cy="7.1" r="0.8" fill="#fff" fill-opacity="0.7"/>'
+
+// Our own wait mark, for a background command that sleeps and checks on something until it happens: an hourglass
+// with sand in both halves, in the same muted gray and with no tile, as the watch's eye.
+export const WAIT_MARK =
+  '<path d="M4 2.2H12M4 13.8H12" stroke="#8a90a0" stroke-width="1.6" stroke-linecap="round"/>' +
+  '<path d="M4.9 2.4V4.4C4.9 6 8 7.2 8 8S4.9 10 4.9 11.6V13.6M11.1 2.4V4.4C11.1 6 8 7.2 8 8S11.1 10 11.1 11.6V13.6" fill="none" stroke="#8a90a0" stroke-width="1.4" stroke-linejoin="round"/>' +
+  '<path d="M6.3 5.2H9.7L8 6.9ZM8 10.6L10.2 13.2H5.8Z" fill="#8a90a0"/>'
+
 // A low pill on a gray rounded track: an optional icon first (SVG markup on a 16-unit square), then one square per
 // item in its color, or each group's count as bold digits; the first count shows even at 0, as the terminal's does.
 export function chip(parts: { n: number; color: string }[], asCounts: boolean, icon?: string, h = 16) {

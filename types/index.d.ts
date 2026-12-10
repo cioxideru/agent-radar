@@ -61,8 +61,9 @@ export type Shell = {
   taskId?: string
   // A Monitor watch: it reports no end of its own, so it counts as running until its deadline.
   until?: number
-  // What it is, for its mark: an agent launch by family, a Monitor watch, or a plain shell command (absent).
-  kind?: 'codex' | 'claude' | 'monitor'
+  // What it is, for its mark: an agent launch by family, a Monitor watch, a command that sleeps and checks until
+  // something happens, or a plain shell command (absent).
+  kind?: 'codex' | 'claude' | 'monitor' | 'wait'
 }
 
 export type View = {

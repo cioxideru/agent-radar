@@ -189,4 +189,43 @@ with tempfile.TemporaryDirectory() as home:
         assert next(r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': stale}))['claude'] if r['path'].endswith('/L1.jsonl'))['by'] is None
         own = scan(home, 'codex:L0', '5', stdin=json.dumps({'spawned': run['spawned']}))['claude']
         assert [(r['path'].split('/')[-1], r['by'], r['up'], r['shellAt']) for r in own] == [('L1.jsonl', 'L0', False, run['spawned']['L1'][2])], own
+    # A chat forked from another starts as a copy of that chat's journal and of its subagents' journals, their lines
+    # still naming the chat they were written in. The fork begins at its own first line and counts its own tokens;
+    # a copied subagent is no agent of it, one it ran itself is.
+    theirs = lambda d, **k: dict(d, sessionId='F0', **k)
+    ours = lambda d, **k: dict(d, sessionId='F1', **k)
+    write(P + 'F1.jsonl', [theirs(user), theirs(reply), ours(user, timestamp=iso(FRESH - 20)),
+                           ours(reply, timestamp=iso(FRESH - 10), message=dict(reply['message'], id='m9', usage={'input_tokens': 3, 'output_tokens': 2}))], FRESH)
+    write(P + 'F1/subagents/agent-c1.jsonl', [theirs(user), theirs(reply)], FRESH)
+    write(P + 'F1/subagents/agent-c2.jsonl', [ours(user, timestamp=iso(FRESH - 5))], FRESH)
+    fork = {r['path'].split('-x-Proj/')[1]: r for r in scan(home, 'all', '15')['claude'] if '/F1' in r['path']}
+    assert sorted(fork) == ['F1.jsonl', 'F1/subagents/agent-c2.jsonl'], sorted(fork)
+    f = fork['F1.jsonl']
+    assert (f['t0'], f['tokIn'], f['tokOut'], f['requests'], f['turns'], f['cwd']) == (iso(FRESH - 20), 3, 2, 1, 1, '/x/Proj'), f
+    assert [r['path'].split('/')[-1] for r in scan(home, 'ended', '0', P + 'F1.jsonl')['recs']] == ['F1.jsonl', 'agent-c2.jsonl']
+    # What a journal says of its background commands. A notice ends one; so does a TaskStop of its task, which sends
+    # no notice; and one from before this session's process began is over with the process that ran it, at the
+    # journal's last word before then. One started since still runs. A fork's copied lines are the other chat's.
+    def call(i, at, **k):
+        return {'type': 'assistant', 'timestamp': iso(at), 'sessionId': k.pop('sid', 'E1'), 'message': {'id': 'c' + i, 'content': [
+            {'type': 'tool_use', 'id': i, 'name': k.pop('name', 'Bash'), 'input': k or {'command': 'run ' + i, 'run_in_background': True}}]}}
+    began = now - 3600
+    write(P + 'E1.jsonl', [
+        call('copied', began - 900, sid='E0'),
+        call('lost', began - 600),
+        dict(user, sessionId='E1', timestamp=iso(began - 300)),
+        call('stopped', began + 60),
+        {'type': 'user', 'timestamp': iso(began + 61), 'sessionId': 'E1', 'toolUseResult': {'backgroundTaskId': 'tk1'},
+         'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'stopped', 'content': 'started'}]}},
+        call('s1', began + 120, name='TaskStop', task_id='tk1'),
+        call('running', began + 180),
+    ], FRESH)
+    json.dump({'sessionId': 'E1', 'pid': os.getpid(), 'startedAt': began * 1000}, open(home + '/.claude/sessions/7.json', 'w'))
+    past = scan(home, 'ended', '0', P + 'E1.jsonl')
+    assert [b['id'] for b in past['bg']] == ['lost', 'stopped', 'running'], past['bg']
+    assert past['done'] == {'stopped': 'killed', 'lost': 'killed'}, past['done']
+    assert past['at'] == {'stopped': iso(began + 120), 'lost': iso(began - 300)}, past['at']
+    os.remove(home + '/.claude/sessions/7.json')
+    # With no process of its own to tell by, only what the journal says ended has.
+    assert scan(home, 'ended', '0', P + 'E1.jsonl')['done'] == {'stopped': 'killed'}
     print('scan.py: ok')

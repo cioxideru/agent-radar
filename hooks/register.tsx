@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Agent, Shell, Stats, View } from '../types'
-import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK } from './charts'
+import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK, WAIT_MARK, WATCH_MARK } from './charts'
 import { STRINGS, type Lang, type Strings } from './i18n'
 import { SCAN_PY } from './scan'
 
@@ -16,7 +16,7 @@ type Scan = { codex: Rec[]; claude: Rec[]; title?: string; dirs?: string[]; watc
 // The machine-wide scan both tabs draw from, as it lies in the shared store. `v` tells this shape: a chat still on an
 // older mod writes none, a newer one another number, and each scans for itself rather than read the other's.
 type Shared = { v: number; at: number; mins: number; s: Scan }
-const SCHEMA = 5
+const SCHEMA = 6
 type Rec = {
   path: string; mtime: number; size?: number; tokIn: number; tokOut: number; cwd?: string; t0?: string
   model?: string; effort?: string; title?: string
@@ -45,6 +45,8 @@ const shells = atom({ plugin: 'agent-radar', key: 'shells' } as const, [] as She
 
 const CODEX = /(^|[\s;&|(])codex\s+(exec|e)\b/
 // A headless Claude run is an agent too, not a shell command to list.
+// A command that waits for something: a loop that sleeps between looks, a bare sleep, a tool's own poll or wait.
+const WAITS = /\b(while|until)\b[\s\S]*\bsleep\b|(^|[\s;&|(])sleep\s+\d|\s(poll|wait|watch)(\s|$)/
 const CLAUDE_P = /(^|[\s;&|(])claude\s+(.*\s)?(-p|--print)\b/
 // ponytail: the newest few are kept; past the budget the oldest ended ones go first, then running ones.
 const MAX_SHELLS = 20
@@ -78,7 +80,7 @@ let t: Strings = STRINGS.en
 // Launcher icons: our own drawn marks for Claude and Codex, the same in the rows and the project pills. The apps'
 // icon files blur or turn into a plate at 10-16 px, and drawn marks need no app installed, on any system.
 const MARK: Record<'claude' | 'codex', string> = { claude: CLAUDE_MARK, codex: CODEX_MARK }
-const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MARK, remote: REMOTE_MARK, term: TERM_MARK }).map(([k, m]) =>
+const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MARK, remote: REMOTE_MARK, term: TERM_MARK, watch: WATCH_MARK, wait: WAIT_MARK }).map(([k, m]) =>
   [k, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${m}</svg>`]))
 let home = ''
 // The system this runs on, read at session start; macOS has the Claude Desktop links and Terminal.
@@ -318,7 +320,7 @@ async function pollProject($: $) {
   const sh = await read($, shells)
   // Whatever they started and their subagents hang under them; the rest hang under this session's own row.
   const [kids, started] = fromShells(claudeRows([...claude, ...quiet], now, lastProj!).map(a => (a.parentId ? a : { ...a, parentId: 'main' })), sh)
-  if (sh.some(s => started.has(s.id) && !s.kind)) await update($, shells, l => l.map(s => (started.has(s.id) && !s.kind ? { ...s, kind: 'claude' as const } : s)))
+  if (sh.some(s => started.has(s.id) && s.kind !== 'claude')) await update($, shells, l => l.map(s => (started.has(s.id) ? { ...s, kind: 'claude' as const } : s)))
   const s = lastProj
   const merged = (cur: Agent[]) => withJournal(mergeProject(cur, s, kids, live, past?.done ?? {}, now), [...(rec?.s.claude ?? []), ...(past?.recs ?? [])], me)
   const cur = await read($, agents)
@@ -458,7 +460,7 @@ const endShells = ($: $, told: Record<string, string>) =>
 
 type Past = { done: Record<string, string>; at: Record<string, string>; bg: { id: string; cmd: string; title?: string; ts?: string; timeout?: number }[]; recs?: Rec[] }
 // An agent launch is listed too, under its family's mark.
-export const kindOf = (cmd: string): Shell['kind'] => (CODEX.test(cmd) ? 'codex' : CLAUDE_P.test(cmd) ? 'claude' : undefined)
+export const kindOf = (cmd: string): Shell['kind'] => (CODEX.test(cmd) ? 'codex' : CLAUDE_P.test(cmd) ? 'claude' : WAITS.test(cmd) ? 'wait' : undefined)
 // Over the budget, the oldest ended commands go first (`drop--` counts them off); running ones stay while any ended remain.
 export function trimShells(list: Shell[]): Shell[] {
   let drop = list.length - MAX_SHELLS
@@ -1246,10 +1248,13 @@ export const register: Register = (on, options) => {
     )
     // This session's background shell commands: a folded section under the agents, each command opening its own
     // details. Newest first; the command line is all there is to tell them apart when Claude gave no description.
-    // An agent launch carries its family's mark, as in the rows above; a watch and a plain command a glyph.
+    // An agent launch carries its family's mark, as in the rows above; a watch an eye, since it looks for something;
+    // a command that sleeps and checks until something happens an hourglass; a plain command the prompt. The terminal
+    // has no eye or hourglass that every font draws, so there a dotted circle and a clock face stand for them.
     const kindMark = (s: Shell) => s.kind === 'codex' || s.kind === 'claude'
       ? (Svg ? <Svg source={ICONS[s.kind]!} alt={s.kind} width={16} height={16} /> : <Text color={C[s.kind]}>{s.kind === 'codex' ? '◆' : '✳'}</Text>)
-      : <Text color={C.muted}>{s.kind === 'monitor' ? '◎' : '❯'}</Text>
+      : (s.kind === 'monitor' || s.kind === 'wait') && Svg ? <Svg source={ICONS[s.kind === 'wait' ? 'wait' : 'watch']!} alt={s.kind} width={16} height={16} />
+      : <Text color={C.muted}>{s.kind === 'monitor' ? '⊙' : s.kind === 'wait' ? '◔' : '❯'}</Text>
     const shellRows = () => {
       if (!bgCmds.length) return []
       const active = bgCmds.filter(s => !ENDED.has(s.status))
