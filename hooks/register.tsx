@@ -84,7 +84,8 @@ const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MAR
   [k, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${m}</svg>`]))
 let home = ''
 // The system this runs on, read at session start; macOS has the Claude Desktop links and Terminal.
-let os: 'mac' | 'linux' | 'win' = 'mac'
+type Os = 'mac' | 'linux' | 'win'
+let os: Os = 'mac'
 // The system's handler for a URL, folder or file; a file's folder where "show in Finder" has no equivalent. Windows
 // wants its own separators in a path (the scanner's use /), and Explorer's /select is its "show in Finder".
 export const winPath = (p: string) => (/^[a-z][a-z0-9+.-]+:/i.test(p) ? p : p.replace(/\//g, '\\'))
@@ -227,7 +228,7 @@ const blank = (id: string, now: number): Agent => ({
 export const BOOT = "import io,sys;b=sys.stdin.buffer.read();i=b.index(bytes(1));sys.stdin=io.TextIOWrapper(io.BytesIO(b[i+1:]),'utf-8');exec(compile(b[:i],'scan.py','exec'))"
 // Windows may have only the py launcher, or a python that is the Store's stub (it answers 9009): the first that runs
 // is kept for the load, for the system it was found on: a scan asked for before the system is known must not settle it.
-let python: { os: typeof os; exe: string[] } | undefined
+let python: { os: Os; exe: string[] } | undefined
 async function py($: $, args: string[], stdin = '{}') {
   const cache = os === 'mac' ? ['-X', `pycache_prefix=${home}/Library/Caches/agent-radar`] : []
   const [code, input] = os === 'win' ? [BOOT, SCAN_PY + '\0' + stdin] : [SCAN_PY, stdin]
