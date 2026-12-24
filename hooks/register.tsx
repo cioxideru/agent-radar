@@ -235,7 +235,7 @@ export function taskEnded(text: string): { toolUseId: string; status: string } |
   const u = /<tool-use-id>(\w+)</.exec(text)?.[1], st = /<status>(\w+)</.exec(text)?.[1]
   return u && st ? { toolUseId: u, status: endStatus(st) } : undefined
 }
-const endStatus = (st: string) => (ENDED.has(st) ? st : 'completed')
+const endStatus = (st: string) => (ENDED.has(st) ? st : st === 'stopped' ? 'killed' : 'completed')
 const openBg = (a: Agent) => a.id.startsWith('cx:') && !a.rollout && a.how.endsWith(t.bg) && !ENDED.has(a.status)
 // A row read from a journal on disk rather than kept by this session's hooks.
 const scanned = (a: Agent) => a.family === 'claude' && a.id === a.journal
@@ -458,6 +458,14 @@ const statsOf = (r: Rec): Stats => ({
 const endShells = ($: $, told: Record<string, string>) =>
   update($, shells, l => l.map(s => (!ENDED.has(s.status) && told[s.id] ? { ...s, status: endStatus(told[s.id]!), t1: Date.now() } : s)))
 
+// A stopped task sends no notice of its end, whoever stopped it: the stop itself marks the command and the Codex run.
+async function endTask($: $, task: string) {
+  const end = <T extends { taskId?: string; status: string; t1?: number }>(l: T[]) =>
+    l.map(x => (x.taskId === task && !ENDED.has(x.status) ? { ...x, status: 'killed', t1: Date.now() } : x))
+  await update($, shells, end)
+  await update($, agents, end)
+}
+
 type Past = { done: Record<string, string>; at: Record<string, string>; bg: { id: string; cmd: string; title?: string; ts?: string; timeout?: number }[]; recs?: Rec[] }
 // An agent launch is listed too, under its family's mark.
 export const kindOf = (cmd: string): Shell['kind'] => (CODEX.test(cmd) ? 'codex' : CLAUDE_P.test(cmd) ? 'claude' : WAITS.test(cmd) ? 'wait' : undefined)
@@ -477,7 +485,8 @@ export function pastShells(list: Shell[], past: Past): Shell[] {
   return trimShells([...list, ...added].sort((x, y) => x.t0 - y.t0).map(s =>
     !ENDED.has(s.status) && past.done[s.id] ? { ...s, status: endStatus(past.done[s.id]!), t1: when(past.at[s.id]) } : s))
 }
-// ponytail: a Monitor whose command exits early still reads as running until its deadline; nothing tells of the exit.
+// A Monitor whose command exits early sends a notice as any task does; one that reaches its deadline names no call, so
+// the deadline ends it here.
 export const shellNow = (s: Shell, now: number): Shell => (s.until && !ENDED.has(s.status) && now > s.until ? { ...s, status: 'completed', t1: s.until } : s)
 
 function recToCodex(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
@@ -811,10 +820,10 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const cmd = e.command, bg = !!e.run_in_background, codex = CODEX.test(cmd)
-    if (!bg && !codex) return next(e)
     const id = 'cx:' + e.tool_use_id, sid = e.tool_use_id
     // Every background command is listed with the others, an agent launch under its family's mark.
-    if (bg) await update($, shells, l => trimShells([...l, { id: sid, cmd, title: e.description, t0: Date.now(), status: 'running', kind: kindOf(cmd) }]))
+    const shell: Shell = { id: sid, cmd, title: e.description, t0: Date.now(), status: 'running', kind: kindOf(cmd) }
+    if (bg) await update($, shells, l => trimShells([...l, shell]))
     const p = parseCodex(cmd)
     if (codex) await upsert($, id, {}, {
       id, parentId: e.agentId ?? 'main', project: here || projectOf(root), title: e.description || p.prompt || 'codex exec',
@@ -825,8 +834,12 @@ export const register: Register = (on, options) => {
     const failed = !!(r.deny || r.isError)
     const taskId = (r.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
     if (bg) await update($, shells, l => l.map(s => (s.id !== sid ? s : failed ? { ...s, status: 'failed', t1: Date.now() } : { ...s, taskId, at: Date.now() })))
-    if (codex && !bg) await upsert($, id, { status: failed ? 'failed' : 'completed', t1: Date.now() })
-    else if (codex && taskId) await upsert($, id, { taskId })
+    // A foreground command the engine moved to the background itself (its timeout ran out, a message came in, Ctrl+B)
+    // comes back with a task and still runs: it is a background command from here on.
+    const moved = !bg && !failed && !!taskId
+    if (moved) await update($, shells, l => trimShells([...l, { ...shell, taskId }]))
+    if (codex && !bg && !moved) await upsert($, id, { status: failed ? 'failed' : 'completed', t1: Date.now() })
+    else if (codex && taskId) await upsert($, id, { taskId, how: 'codex exec · ' + t.bg })
     return r
   }).catch(($, e, next) => next(e))
 
@@ -841,12 +854,20 @@ export const register: Register = (on, options) => {
     return r
   }).catch(($, e, next) => next(e))
 
+  on('tool.call', { tool: 'TaskStop' }, async ($, e, next) => {
+    const r = await next(e)
+    const task = (r.result as { task_id?: string } | undefined)?.task_id ?? e.task_id ?? e.shell_id
+    if (task && !r.deny && !r.isError) await endTask($, task)
+    return r
+  }).catch(($, e, next) => next(e))
+
   // The notification a background task sends when it ends; a codex run with no rollout of its own ends here.
+  // The queue's record of it comes the moment the task ends, the row itself only once the tool then running is done.
   // It runs on every row the session keeps, so it never holds the row up: the row goes on first, the mark follows.
   on('session.append', async ($, e, next) => {
     const r = await next(e)
     try {
-      const end = e.origin?.kind === 'task-notification'
+      const end = e.door === 'queue' || e.origin?.kind === 'task-notification'
         ? taskEnded((e.message?.content ?? []).map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('')) : undefined
       if (end) void update($, agents, l => l.map(a => (a.id === 'cx:' + end.toolUseId && openBg(a) ? { ...a, status: end.status, t1: Date.now() } : a))).catch(() => {})
       if (end) void endShells($, { [end.toolUseId]: end.status }).catch(() => {})
@@ -1306,9 +1327,7 @@ export const register: Register = (on, options) => {
             <Text mono wrap="wrap">{s.cmd.slice(0, 2000)}</Text>
             <Box flexDirection="row" flexWrap="wrap" gap={1}>
               {s.taskId && !ENDED.has(s.status) && (view.confirm === 'sh:' + s.id
-                ? btn('sh-stop-yes', '■', t.btn.sure, C.failed!, () => tool({ tool: 'TaskStop', task_id: s.taskId! }, t.stopped,
-                  // A stopped watch sends no notice of its end: marked here once the stop went through.
-                  () => update($, shells, l => l.map(x => (x.id === s.id ? { ...x, status: 'killed', t1: Date.now() } : x)))), true)
+                ? btn('sh-stop-yes', '■', t.btn.sure, C.failed!, () => tool({ tool: 'TaskStop', task_id: s.taskId! }, t.stopped, () => endTask($, s.taskId!)), true)
                 : btn('sh-stop', '■', t.btn.stop, C.failed!, () => void update($, viewA, v => ({ ...v, confirm: 'sh:' + s.id, note: t.confirmStop }))))}
               {btn('sh-cmd', '⧉', t.btn.cmd, C.muted!, () => copy(s.cmd, t.launchWhat))}
             </Box>
@@ -1331,7 +1350,7 @@ export const register: Register = (on, options) => {
         out.push(btn('a-hand', '⇄', t.btn.handoff, C.work!, () => run(opener(handoffUrl(a.cwd!, a.title, a.journal!)), t.handedOff)))
       if (stopId && !ENDED.has(a.status))
         out.push(view.confirm === a.id
-          ? btn('a-stop-yes', '■', t.btn.sure, C.failed!, () => tool({ tool: 'TaskStop', task_id: stopId }, t.stopped), true)
+          ? btn('a-stop-yes', '■', t.btn.sure, C.failed!, () => tool({ tool: 'TaskStop', task_id: stopId }, t.stopped, () => endTask($, stopId)), true)
           : btn('a-stop', '■', t.btn.stop, C.failed!, () => void update($, viewA, v => ({ ...v, confirm: a.id, note: t.confirmStop }))))
       if (sub && !ENDED.has(a.status))
         out.push(btn('a-ask', '?', t.btn.status, C.fresh!, () => tool({ tool: 'SendMessage', to: a.id, summary: 'Agent Radar', message: t.askStatus }, t.asked)))

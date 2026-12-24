@@ -281,6 +281,12 @@ if mode == 'ended':
     # task: a background task's id → the Bash call that started it; stops: the tasks a TaskStop call ended, which
     # sends no notice of its own.
     task, stops = {}, {}
+    # asked: each Bash call's line, by the ids in it, for a command the engine moved to the background itself (its
+    # timeout ran out, a message came in): nothing in the call says so, only the task its result names.
+    asked = {}
+    def ran(b, ts):
+        i = b['input']
+        return {'id': b.get('id'), 'cmd': i['command'], 'title': i.get('description'), 'ts': ts}
     # The session's own journal and its subagents': a subagent's background commands are the session's too.
     journals = [q for j in extra for q in [j] + files(j[:-6] + '/subagents/agent-*.jsonl')]
     # When this session's process began: a background command belongs to the process that started it, so one from
@@ -299,6 +305,8 @@ if mode == 'ended':
                 m = re.search(r'"timestamp":"([^"]+)"', l[:4000]) or re.search(r'"timestamp":"([^"]+)"', l[-4000:])
                 if m and (iso(m.group(1)) or began) < began:
                     quit = m.group(1)
+            if '"name":"Bash"' in l and '"type":"assistant"' in l:
+                asked.update((i, l) for i in re.findall(r'"id":"([^"]+)"', l))
             if ('"run_in_background":true' in l or '"name":"Monitor"' in l or '"name":"TaskStop"' in l) and '"type":"assistant"' in l:
                 d = load(l)
                 for b in (d.get('message') or {}).get('content') or []:
@@ -306,10 +314,9 @@ if mode == 'ended':
                         continue
                     i = b['input']
                     if b.get('name') == 'Bash' and i.get('run_in_background') and i.get('command'):
-                        bg.append({'id': b.get('id'), 'cmd': i['command'], 'title': i.get('description'), 'ts': d.get('timestamp')})
+                        bg.append(ran(b, d.get('timestamp')))
                     elif b.get('name') == 'Monitor' and i.get('command'):
-                        bg.append({'id': b.get('id'), 'cmd': i['command'], 'title': i.get('description'), 'ts': d.get('timestamp'),
-                                   'timeout': min(int(i.get('timeout_ms') or 300000), 1800000)})
+                        bg.append(dict(ran(b, d.get('timestamp')), timeout=min(int(i.get('timeout_ms') or 300000), 1800000)))
                     elif b.get('name') == 'TaskStop' and i.get('task_id'):
                         stops[i['task_id']] = d.get('timestamp')
             if '"backgroundTaskId"' in l and '"type":"user"' in l:
@@ -318,7 +325,10 @@ if mode == 'ended':
                 content = (d.get('message') or {}).get('content')
                 for b in content if isinstance(res, dict) and res.get('backgroundTaskId') and isinstance(content, list) else []:
                     if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id'):
-                        task[res['backgroundTaskId']] = b['tool_use_id']
+                        u = task[res['backgroundTaskId']] = b['tool_use_id']
+                        c = load(asked.get(u, '{}')) if all(x['id'] != u for x in bg) else {}
+                        bg += [ran(x, c.get('timestamp')) for x in (c.get('message') or {}).get('content') or []
+                               if isinstance(x, dict) and x.get('id') == u and (x.get('input') or {}).get('command')]
             if '<task-notification>' not in l or '"type":"assistant"' in l:
                 continue
             for n in re.findall(r'<task-notification>(.*?)</task-notification>', l):

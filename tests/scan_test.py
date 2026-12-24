@@ -219,10 +219,16 @@ with tempfile.TemporaryDirectory() as home:
          'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'stopped', 'content': 'started'}]}},
         call('s1', began + 120, name='TaskStop', task_id='tk1'),
         call('running', began + 180),
+        # Asked for in the foreground, moved to the background by the engine at its timeout: its result names a task.
+        call('plain', began + 190, command='make'),
+        call('moved', began + 200, command='make test', description='Tests'),
+        {'type': 'user', 'timestamp': iso(began + 320), 'sessionId': 'E1', 'toolUseResult': {'backgroundTaskId': 'tk2', 'timedOutAfterMs': 120000},
+         'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'moved', 'content': 'moved'}]}},
     ], FRESH)
     json.dump({'sessionId': 'E1', 'pid': os.getpid(), 'startedAt': began * 1000}, open(home + '/.claude/sessions/7.json', 'w'))
     past = scan(home, 'ended', '0', P + 'E1.jsonl')
-    assert [b['id'] for b in past['bg']] == ['lost', 'stopped', 'running'], past['bg']
+    assert [b['id'] for b in past['bg']] == ['lost', 'stopped', 'running', 'moved'], past['bg']
+    assert past['bg'][-1] == {'id': 'moved', 'cmd': 'make test', 'title': 'Tests', 'ts': iso(began + 200)}, past['bg'][-1]
     assert past['done'] == {'stopped': 'killed', 'lost': 'killed'}, past['done']
     assert past['at'] == {'stopped': iso(began + 120), 'lost': iso(began - 300)}, past['at']
     os.remove(home + '/.claude/sessions/7.json')

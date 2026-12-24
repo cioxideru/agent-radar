@@ -237,8 +237,30 @@ test('a background codex run can be stopped after a confirming second press', as
   const yes = (await ui.find({ type: 'Button', text: /Sure/ } as never)) as { key: string }
   await ui.press({ key: yes.key })
   expect(calls).toContain('stop:bg7f3k2')
-  // The list is still drawn, the run's row in it.
+  // No notice tells of a stop: the run is over at once, among the finished ones.
+  expect(await drawnAs(ui)).toEqual([])
+  await ui.press({ key: 'f-done' })
   expect(await drawnAs(ui)).toContain('r')
+  expect(await ui.find({ type: 'Button', text: /Stop/ } as never)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a foreground command the engine moved to the background is listed as one, a codex run still running, until a TaskStop ends it', async ($, on) => {
+  on('tool.call', ($, e) => (e.tool === 'TaskStop'
+    ? { result: { message: 'Stopped', task_id: (e as { task_id?: string }).task_id, task_type: 'local_bash' } }
+    : { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bg' + (e as { description?: string }).description!.length, timedOutAfterMs: 120000 } }) as never)
+  await $.tool.call({ tool: 'Bash', command: 'make test', description: 'Tests' })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-astra "Review the diff please"', description: 'Diff review' })
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  expect(await ui.find({ type: 'Button', text: /Active 2/ } as never)).toBeDefined()
+  expect(await drawnAs(ui)).toContain('r')
+  expect(await ui.find({ type: 'Text', text: /exec · bg/ })).toBeDefined()
+  // The session stops them itself, with no press here.
+  await $.tool.call({ tool: 'TaskStop', task_id: 'bg5' })
+  expect(await ui.find({ type: 'Button', text: /Active 1/ } as never)).toBeDefined()
+  await $.tool.call({ tool: 'TaskStop', task_id: 'bg11' })
+  expect(await ui.find({ type: 'Button', text: /Active 0/ } as never)).toBeDefined()
+  expect(await drawnAs(ui)).toEqual([])
   await ui.unmount()
 })
 
@@ -410,7 +432,7 @@ test("a narrowing pane shortens the background commands' switches rather than wr
 })
 
 test('background commands list the running ones by default, agent launches under their mark, each opening its details', async ($, on) => {
-  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bgB1' } }) as never)
+  on('tool.call', ($, e) => ({ result: { stdout: '', stderr: '', interrupted: false, ...('run_in_background' in e && e.run_in_background ? { backgroundTaskId: 'bg' + e.tool_use_id } : {}) } }) as never)
   await $.tool.call({ tool: 'Bash', command: 'npm run build -- --watch', description: 'Watch the build', run_in_background: true })
   await $.tool.call({ tool: 'Bash', command: 'claude -p "summarize the log"', description: 'Headless summary', run_in_background: true })
   await $.tool.call({ tool: 'Bash', command: 'ls -la', description: 'List files' })

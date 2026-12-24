@@ -164,6 +164,7 @@ test('a Desktop session started from another sits under it, and a task notificat
   expect(ordered(rows).map(r => r.guide + r.a.title)).toEqual(['Lead', '└─ Side'])
   expect(taskEnded('<task-id>b1</task-id>\n<tool-use-id>toolu_01X</tool-use-id>\n<status>killed</status>')).toEqual({ toolUseId: 'toolu_01X', status: 'killed' })
   expect(taskEnded('<tool-use-id>toolu_01X</tool-use-id><status>done</status>')!.status).toBe('completed')
+  expect(taskEnded('<tool-use-id>toolu_01X</tool-use-id><status>stopped</status>')!.status).toBe('killed')
   expect(taskEnded('no notification here')).toBeUndefined()
 })
 
