@@ -16,9 +16,23 @@ def write(path, lines, mtime):
 
 
 def scan(home, *args, stdin='{}', cwd=None):
-    r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'scan.py'), *args], input=stdin, capture_output=True, text=True, env={**os.environ, 'HOME': home}, cwd=cwd)
+    r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'scan.py'), *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming'}, cwd=cwd)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
+
+
+def started(pid):
+    # When a process began, as the records name it: ps's words, or on Windows its creation time as Windows counts it.
+    if sys.platform != 'win32':
+        return subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True, env=dict(os.environ, TZ='UTC', LC_ALL='C')).stdout.strip()
+    import ctypes as c
+    k = c.WinDLL('kernel32')
+    k.OpenProcess.restype, k.CloseHandle.argtypes = c.c_void_p, (c.c_void_p,)
+    k.GetProcessTimes.argtypes = (c.c_void_p,) + (c.POINTER(c.c_ulonglong),) * 4
+    h, t = k.OpenProcess(0x1000, False, pid), [c.c_ulonglong() for _ in range(4)]
+    k.GetProcessTimes(h, *map(c.byref, t))
+    k.CloseHandle(h)
+    return str(t[0].value)
 
 
 def iso(t):
@@ -26,6 +40,7 @@ def iso(t):
 
 
 with tempfile.TemporaryDirectory() as home:
+    home = home.replace(os.sep, '/')  # the scanner's paths use / on every system
     P = home + '/.claude/projects/-x-Proj/'
     user = {'type': 'user', 'cwd': '/x/Proj', 'timestamp': iso(OLD - 60), 'message': {'role': 'user', 'content': 'start'}}
     reply = {'type': 'assistant', 'cwd': '/x/Proj', 'timestamp': iso(OLD - 50), 'entrypoint': 'cli',
@@ -105,7 +120,7 @@ with tempfile.TemporaryDirectory() as home:
     assert one['dirs'] == [home + '/.codex/sessions/' + d for d in sorted({day, (datetime.date.today() - datetime.timedelta(days=1)).strftime('%Y/%m/%d')})], one['dirs']
 
     # A live session's Desktop title and the folder its record lies in, whether or not its journal is listed.
-    A = home + ('/Library/Application Support' if sys.platform == 'darwin' else '/.config') + '/Claude/claude-code-sessions/a/b/'
+    A = home + {'darwin': '/Library/Application Support', 'win32': '/AppData/Roaming'}.get(sys.platform, '/.config') + '/Claude/claude-code-sessions/a/b/'
     os.makedirs(A)
     json.dump({'sessionId': 'local_1', 'cliSessionId': 'S2', 'title': 'Quiet chat', 'cwd': '/x/Proj'}, open(A + 'local_1.json', 'w'))
     json.dump({'sessionId': 'local_2', 'cliSessionId': 'S9', 'title': 'Not running', 'cwd': '/x/Proj'}, open(A + 'local_2.json', 'w'))
@@ -140,7 +155,7 @@ with tempfile.TemporaryDirectory() as home:
 
     # A worktree outside .claude/worktrees belongs to its repository, found from a folder inside it; a plain repository
     # and a folder in no repository are their own projects.
-    W = os.path.realpath(home) + '/work'  # the folder Python finds itself in, /private/var on macOS
+    W = os.path.realpath(home).replace(os.sep, '/') + '/work'  # the folder Python finds itself in, /private/var on macOS
     os.makedirs(home + '/work/Repo/.git/worktrees/feat')
     os.makedirs(home + '/work/wt/feat/src')
     open(home + '/work/wt/feat/.git', 'w').write('gitdir: ../../Repo/.git/worktrees/feat\n')
@@ -151,44 +166,44 @@ with tempfile.TemporaryDirectory() as home:
     # A chat another chat's shell started: its process descends from that chat's, through what ran in the shell. Listed
     # while its process lives however quiet, its starter with it, at work as its record says; kept under the starter
     # once it ends, by the links the next scan is given, for a day; and found by the starter's own scan.
-    if sys.platform != 'win32':
-        tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); print(c.pid, flush=True); time.sleep(60)'],
-                                stdout=subprocess.PIPE, text=True)
-        kid = int(tree.stdout.readline())
-        try:
-            write(P + 'L0.jsonl', [user, reply], OLD)
-            write(P + 'L1.jsonl', [user, reply], OLD)
-            json.dump({'sessionId': 'L0', 'pid': tree.pid, 'hostSessionId': 'local_l0'}, open(home + '/.claude/sessions/5.json', 'w'))
-            json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy'}, open(home + '/.claude/sessions/6.json', 'w'))
-            run = scan(home, 'all', '15')
-            rows = {r['path'].split('/')[-1]: r for r in run['claude']}
-            assert (rows['L1.jsonl']['by'], rows['L1.jsonl']['busy']) == ('L0', True), rows.get('L1.jsonl')
-            assert rows['L0.jsonl']['by'] is None and not rows['L0.jsonl']['busy'], sorted(rows)
-            assert list(run['spawned']) == ['L1'] and run['spawned']['L1'][0] == 'L0', run['spawned']
-            # Its process lives, and the link tells when the process right under the starter began: the Bash call's shell.
-            assert rows['L1.jsonl']['up'] and rows['L0.jsonl']['up'] and abs(rows['L1.jsonl']['shellAt'] - now) < 30, rows['L1.jsonl']
-            assert run['spawned']['L1'][2] == rows['L1.jsonl']['shellAt']
-            # A record left by a killed chat whose process id went to another process: it began at another time, so
-            # it is no chat's; one that names its true start is.
-            began = subprocess.run(['ps', '-p', str(kid), '-o', 'lstart='], capture_output=True, text=True, env=dict(os.environ, TZ='UTC', LC_ALL='C')).stdout.strip()
-            json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': 'Mon Jan  1 00:00:00 2001'}, open(home + '/.claude/sessions/6.json', 'w'))
-            assert scan(home, 'all', '15')['spawned'] == {}
-            json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': began}, open(home + '/.claude/sessions/6.json', 'w'))
-            assert list(scan(home, 'all', '15')['spawned']) == ['L1'], began
-        finally:
-            tree.kill()
-            tree.wait()
-            os.kill(kid, 9)
-        for f in ('5', '6'):
-            os.remove(home + '/.claude/sessions/' + f + '.json')
-        write(P + 'L1.jsonl', [user, reply], FRESH)
-        after = {r['path'].split('/')[-1]: r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': run['spawned']}))['claude']}
-        assert (after['L1.jsonl']['by'], after['L1.jsonl']['busy'], after['L1.jsonl']['up']) == ('L0', False, False) and 'L0.jsonl' in after, after.get('L1.jsonl')
-        assert after['L1.jsonl']['shellAt'] == run['spawned']['L1'][2]
-        stale = {'L1': ['L0', now - 2 * 86400]}
-        assert next(r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': stale}))['claude'] if r['path'].endswith('/L1.jsonl'))['by'] is None
-        own = scan(home, 'codex:L0', '5', stdin=json.dumps({'spawned': run['spawned']}))['claude']
-        assert [(r['path'].split('/')[-1], r['by'], r['up'], r['shellAt']) for r in own] == [('L1.jsonl', 'L0', False, run['spawned']['L1'][2])], own
+    tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); print(c.pid, flush=True); time.sleep(60)'],
+                            stdout=subprocess.PIPE, text=True)
+    kid = int(tree.stdout.readline())
+    try:
+        write(P + 'L0.jsonl', [user, reply], OLD)
+        write(P + 'L1.jsonl', [user, reply], OLD)
+        json.dump({'sessionId': 'L0', 'pid': tree.pid, 'hostSessionId': 'local_l0'}, open(home + '/.claude/sessions/5.json', 'w'))
+        json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy'}, open(home + '/.claude/sessions/6.json', 'w'))
+        run = scan(home, 'all', '15')
+        rows = {r['path'].split('/')[-1]: r for r in run['claude']}
+        assert (rows['L1.jsonl']['by'], rows['L1.jsonl']['busy']) == ('L0', True), rows.get('L1.jsonl')
+        assert rows['L0.jsonl']['by'] is None and not rows['L0.jsonl']['busy'], sorted(rows)
+        assert list(run['spawned']) == ['L1'] and run['spawned']['L1'][0] == 'L0', run['spawned']
+        # Its process lives, and the link tells when the process right under the starter began: the Bash call's shell.
+        assert rows['L1.jsonl']['up'] and rows['L0.jsonl']['up'] and abs(rows['L1.jsonl']['shellAt'] - now) < 30, rows['L1.jsonl']
+        assert run['spawned']['L1'][2] == rows['L1.jsonl']['shellAt']
+        # A record left by a killed chat whose process id went to another process: it began at another time, so
+        # it is no chat's; one that names its true start is.
+        began = started(kid)
+        wrong = '126227808000000000' if sys.platform == 'win32' else 'Mon Jan  1 00:00:00 2001'
+        json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': wrong}, open(home + '/.claude/sessions/6.json', 'w'))
+        assert scan(home, 'all', '15')['spawned'] == {}
+        json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': began}, open(home + '/.claude/sessions/6.json', 'w'))
+        assert list(scan(home, 'all', '15')['spawned']) == ['L1'], began
+    finally:
+        tree.kill()
+        tree.wait()
+        os.kill(kid, 9)
+    for f in ('5', '6'):
+        os.remove(home + '/.claude/sessions/' + f + '.json')
+    write(P + 'L1.jsonl', [user, reply], FRESH)
+    after = {r['path'].split('/')[-1]: r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': run['spawned']}))['claude']}
+    assert (after['L1.jsonl']['by'], after['L1.jsonl']['busy'], after['L1.jsonl']['up']) == ('L0', False, False) and 'L0.jsonl' in after, after.get('L1.jsonl')
+    assert after['L1.jsonl']['shellAt'] == run['spawned']['L1'][2]
+    stale = {'L1': ['L0', now - 2 * 86400]}
+    assert next(r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': stale}))['claude'] if r['path'].endswith('/L1.jsonl'))['by'] is None
+    own = scan(home, 'codex:L0', '5', stdin=json.dumps({'spawned': run['spawned']}))['claude']
+    assert [(r['path'].split('/')[-1], r['by'], r['up'], r['shellAt']) for r in own] == [('L1.jsonl', 'L0', False, run['spawned']['L1'][2])], own
     # A chat forked from another starts as a copy of that chat's journal and of its subagents' journals, their lines
     # still naming the chat they were written in. The fork begins at its own first line and counts its own tokens;
     # a copied subagent is no agent of it, one it ran itself is.

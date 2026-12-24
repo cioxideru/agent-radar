@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, sparkline, stackBar } from '../hooks/charts'
 
 import type { Agent, Shell } from '../types'
-import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, withJournal } from '../hooks/register'
+import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, psq, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, winPath, withJournal } from '../hooks/register'
 
 test('parses a codex exec command line', () => {
   const p = parseCodex(`codex exec -m gpt-6-astra -c model_reasoning_effort=max -s read-only "Review the PaymentService diff"`)
@@ -142,6 +142,10 @@ test('context colors follow the fill thresholds and handoff links carry folder a
   expect(url.searchParams.get('q')).toContain('/j/s.jsonl')
   expect(shq("it's")).toBe(`'it'\\''s'`)
   expect(asq('a "b" \\c')).toBe('a \\"b\\" \\\\c')
+  expect(psq("it's")).toBe("'it''s'")
+  // Windows wants its own separators in a path, and a link as it is.
+  expect(winPath('C:/Users/u/.claude/s.jsonl')).toBe('C:\\Users\\u\\.claude\\s.jsonl')
+  expect(winPath('claude://code/new?folder=C%3A%2Fx')).toBe('claude://code/new?folder=C%3A%2Fx')
 })
 
 test('codex shells that never ran a turn are left out of all sessions', () => {
