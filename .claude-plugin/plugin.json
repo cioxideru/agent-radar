@@ -1,6 +1,6 @@
 {
   "name": "agent-radar",
-  "version": "3.0.4",
+  "version": "3.1.0",
   "description": "Live pane of running agents: Claude subagents and the Codex and Antigravity runs they launch, with model, effort, tokens, context, thinking, time and launch method",
   "author": { "name": "cioxideru", "url": "https://github.com/cioxideru" },
   "homepage": "https://github.com/cioxideru/agent-radar",
