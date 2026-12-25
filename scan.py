@@ -9,7 +9,7 @@ H = os.path.expanduser('~').replace(os.sep, '/')
 cache, last = {}, {}
 try:
     last = json.loads(sys.stdin.buffer.read().decode('utf-8', 'replace') or '{}') if not sys.stdin.isatty() else {}
-    cache = {r['path']: r for k in ('codex', 'claude', 'kept') for r in (last.get(k) or [])}
+    cache = {r['path']: r for k in ('codex', 'claude', 'agy', 'kept') for r in (last.get(k) or [])}
 except (ValueError, OSError, AttributeError):
     pass
 
@@ -142,7 +142,7 @@ def codex(p, mt, r):
     return r
 
 def claude(p, mt, r):
-    # launches: the codex exec Bash calls this journal made, kept with it so a cached journal still pairs its runs.
+    # launches: the codex exec and agy Bash calls this journal made, kept with it so a cached journal still pairs its runs.
     r.update(path=p, mtime=mt * 1000)
     if 'go' not in r:
         r.update(dict.fromkeys(('tokIn', 'tokOut', 'cacheRead', 'cacheWrite', 'requests', 'turns'), 0), launches=[],
@@ -192,8 +192,9 @@ def claude(p, mt, r):
                     continue
                 tools[b.get('name')] = tools.get(b.get('name'), 0) + 1
                 cmd = str((b.get('input') or {}).get('command', '')) if isinstance(b.get('input'), dict) else ''
-                if 'codex' in cmd and ' exec' in cmd:
-                    r['launches'].append({'ts': d.get('timestamp'), 'path': p, 'cmd': cmd[:600], 'title': b['input'].get('description'), 'bg': bool(b['input'].get('run_in_background'))})
+                kind = 'codex' if 'codex' in cmd and ' exec' in cmd else 'agy' if AGY.search(cmd) else None
+                if kind:
+                    r['launches'].append({'kind': kind, 'ts': d.get('timestamp'), 'path': p, 'cmd': cmd[:600], 'title': b['input'].get('description'), 'bg': bool(b['input'].get('run_in_background'))})
         elif b'"type":"user"' in l and b'"isMeta":true' not in l and b'"tool_result"' not in l:
             r['turns'] += 1
         elif b'"custom-title"' in l[:40] or b'"ai-title"' in l[:40]:
@@ -230,6 +231,148 @@ def count(r, reply, u, t):
     # The context is the newest reply's input.
     if t >= go['at']:
         go['at'], r['ctx'] = t, new[0]
+
+# Antigravity: its CLI (agy) and its app keep their conversations in two folders of one shape.
+AG = H + '/.gemini/antigravity'
+# A headless run of agy in a shell command, not its other subcommands.
+AGY = re.compile(r'(?:^|[\s;&|(/])agy\s(?:[^|;&]*\s)?(?:-p|--print|--prompt|--(?:in|out)put-format)\b')
+
+def agyfiles(i='*'):
+    return files(AG + '*/brain/' + i + '/.system_generated/logs/transcript.jsonl')
+
+def agy(p, mt, r):
+    # The journal of a conversation: a line for each step, written when the step is over. A reply counts the input it
+    # took from the cache apart from the rest.
+    r.update(path=p, mtime=mt * 1000, id=p.split('/')[-4])
+    if 'go' not in r:
+        r.update(dict.fromkeys(('tokIn', 'tokOut', 'cacheRead', 'requests', 'turns'), 0), go={'tools': {}, 'pts': {}, 'gen': [0, 0]})
+    go = r['go']
+    for l in lines(p, r):
+        d = load(l)
+        r.setdefault('t0', d.get('created_at'))
+        r['turns'] += d.get('type') == 'USER_INPUT'
+        if 'title' not in r and d.get('content'):
+            # The request without its wrapping; an agent that another started has that one's message in its place.
+            m = re.search(r'<USER_REQUEST>\s*(.+)|\bcontent=(.+)', str(d['content']))
+            r['title'] = opening((m.group(1) or m.group(2)) if m else str(d['content']))
+        if isinstance(d.get('input_tokens'), int):
+            cached, said = d.get('cache_read_tokens') or 0, d.get('output_tokens') or 0
+            r['ctx'] = d['input_tokens'] + cached
+            for k, n in (('tokIn', r['ctx']), ('tokOut', said), ('cacheRead', cached), ('requests', 1)):
+                r[k] += n
+            plot(go['pts'], iso(d.get('created_at')), said)
+        if d.get('model'):
+            r['model'], r['effort'] = leveled(d['model'])
+        for c in d.get('tool_calls') or []:
+            go['tools'][c.get('name')] = go['tools'].get(c.get('name'), 0) + 1
+        # A reply that calls no tool ends the turn, unless it is one that failed.
+        r['over'] = d.get('type') == 'PLANNER_RESPONSE' and d.get('status') == 'DONE' and not d.get('tool_calls')
+    # What the journal leaves out, a reply's thinking and how long the context may grow, is in the conversation's own
+    # database, a record for each reply. The newest may still be written to: it is read again with those after it.
+    i, n = go['gen']
+    for i, b in ask(p.split('/brain/')[0] + '/conversations/' + r['id'] + '.db', 'SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx', i):
+        go['gen'] = [i, n]
+        n += field(b, 1, 4, 9) or 0
+        r['reasoning'], r['ctxWindow'] = n, field(b, 1, 9, 10, 4) or r.get('ctxWindow')
+    r['tools'] = sorted(go['tools'].items(), key=lambda x: -x[1])[:6]
+    r['series'] = go['pts'].get('v', [])
+    return r
+
+def opening(t):
+    # A request as a title: its first sentence, or the words of it a row has room for, since a terminal wraps the rest.
+    t = t.strip().split('\n')[0]
+    m = re.match(r'(.{8,60}?)[.;?!](?:\s|$)', t)
+    return m.group(1) if m else t if len(t) <= 60 else t[:60].rsplit(None, 1)[0] + '…'
+
+def leveled(m):
+    # A model's name there ends in the effort it was asked for.
+    f = re.match(r'(.+)-(none|low|medium|high|xhigh|max)$', m)
+    return f.groups() if f else (m, None)
+
+def ask(db, sql, *args):
+    # A look into one of Antigravity's SQLite files that leaves nothing behind. One in use has its log of changes beside
+    # it, and is read with that, as any reader does. One at rest has none: it is opened as a file nobody will change, or
+    # SQLite would put a log there, or refuse.
+    try:
+        import sqlite3
+        from urllib.parse import quote
+        how = 'mode=ro' if os.path.exists(db + '-wal') else 'immutable=1'
+        c = sqlite3.connect('file://' + '/' * (db[0] != '/') + quote(db, '/:') + '?' + how, uri=True, timeout=0.5)
+        try:
+            return c.execute(sql, args).fetchall()
+        finally:
+            c.close()
+    except Exception:
+        return []
+
+def field(b, *path):
+    # The first value at a path of field numbers in a binary record (protobuf), None where there is none.
+    i = 0
+    def num():
+        nonlocal i
+        v = s = 0
+        while True:
+            v, s, i = v | (b[i] & 127) << s, s + 7, i + 1
+            if b[i - 1] < 128:
+                return v
+    try:
+        while i < len(b):
+            k, v = num(), None
+            if k & 7 == 0:
+                v = num()
+            elif k & 7 == 2:
+                n = num()
+                v, i = b[i:i + n], i + n
+            else:
+                i += {1: 8, 5: 4}[k & 7]
+            if k >> 3 == path[0]:
+                return field(v, *path[1:]) if path[1:] else v
+    except (IndexError, KeyError, TypeError):
+        pass
+
+def agybook():
+    # Antigravity's own list of its conversations, by id: the folder each works in, its title, the one that started it
+    # and as which agent.
+    book = {}
+    for db in files(AG + '*/conversation_summaries.db'):
+        for i, title, dirs, up, agent in ask(db, 'SELECT conversation_id, title, workspace_uris, parent_conversation_id, agent_name FROM conversation_summaries'):
+            from urllib.parse import unquote
+            first = (load(dirs) or [''])[0] if str(dirs).startswith('["file://') else ''
+            cwd = re.sub(r'^file://(/(?=\w:))?', '', unquote(first))
+            book[i] = {k: v for k, v in (('title', title), ('cwd', cwd), ('parent', up), ('agent', agent)) if v}
+    return book
+
+def talk(p, st, book):
+    # A conversation's row, or none if its files say what this scanner does not know: Antigravity promises no shape for
+    # them, and what it changes must not take the other families' rows along.
+    try:
+        r = parse(p, st, agy)
+        r.update(book.get(r['id']) or {})
+        return r
+    except Exception:
+        return None
+
+def agyruns():
+    # What each run of agy has open, by the log it keeps: named by the second it was begun, its process on the first lines,
+    # then each conversation it opens, the last being the one it is in. As records like Claude's own, so a run is found
+    # under the chat whose shell started it. An old log is read only while its process lives.
+    runs = {}
+    for p in sorted(files(AG + '-cli/log/cli-*.log')):
+        try:
+            with open(p, 'rb') as f:
+                pid, st = re.search(rb'process with pid (\d+)', f.read(1024)), os.fstat(f.fileno())
+                if not pid or now - st.st_mtime > mins * 60 and not alive(int(pid.group(1))):
+                    continue
+                f.seek(max(0, st.st_size - (1 << 20)))
+                t = f.read().decode('utf-8', 'replace')
+            began = time.mktime(time.strptime(p[-19:-4], '%Y%m%d_%H%M%S'))
+        except (OSError, ValueError):
+            continue
+        # A headless run says so, and names its model before the journal does.
+        m = re.search(r'Print mode: starting \(.*?model="([^"]*)"', t)
+        for i in re.findall(r'(?:(?:Created|Streaming) conversation |conversationID=")([0-9a-f-]{36})', t):
+            runs[i] = {'sessionId': i, 'pid': int(pid.group(1)), 'began': began, 'log': p, 'print': bool(m), 'model': m.group(1) if m else ''}
+    return runs
 
 def side(p):
     try:
@@ -363,18 +506,25 @@ def launched(recs):
     # do, so with none of the rest alive the process table is not asked. Returns the live ones' chat → [the chat above
     # it, when the process right under that chat began: the shell of the Bash call, which is how the mod tells which
     # command started it], those whose record says they are at work (a headless run's journal goes quiet through a
-    # long tool call).
+    # long tool call), and all that are alive.
     kids = [d for d in recs if d.get('sessionId') and not d.get('hostSessionId') and alive(d.get('pid'), d.get('procStart'))]
     if not kids:
-        return {}, set()
+        return {}, set(), set()
     try:
         up, began = ptable()
     except Exception:
-        return {}, set()
+        up, began = {}, {}
+    if not up:
+        # The table did not come (a busy machine, a ps that failed): no start can be checked, and none of them is over
+        # for that.
+        return {}, set(), {d['sessionId'] for d in kids}
     def same(d):
         # A record outlives a chat that was killed, and its process id goes to another process in time: the record
         # names when its own began, in ps's words, or on Windows as it counts it. One that names none, or otherwise, is
-        # believed.
+        # believed. A run of agy opened its log at 'began', sooner or later after it started itself, so whoever has its
+        # process id and started after that is another (a few seconds aside, as Linux works its starts out).
+        if d.get('began'):
+            return (secs(began.get(d['pid'], '')) or float('inf')) < d['began'] + 10
         was = ' '.join(str(d.get('procStart') or '').split())
         return not re.match(r'\d+$' if WIN else r'[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ [\d:]{8} \d{4}$', was) or was == began.get(d.get('pid'))
     def newer(p, q):
@@ -396,7 +546,7 @@ def launched(recs):
             p, under = up.get(p), p
         if p in chat and p != d['pid']:
             links[d['sessionId']] = [chat[p], secs(began.get(under, ''))]
-    return links, {d['sessionId'] for d in kids if d['sessionId'] in links and d.get('status') == 'busy'}
+    return links, {d['sessionId'] for d in kids if d['sessionId'] in links and d.get('status') == 'busy'}, {d['sessionId'] for d in kids}
 
 # Background tasks this journal was told have ended, by the tool call that started them, and the background shell
 # commands it ran (newest last), so a load picks up what ran before it.
@@ -520,7 +670,7 @@ def parents(paths, desk, spawned):
     return out - set(paths)
 
 days = {(datetime.date.today() - datetime.timedelta(days=i)).strftime('%Y/%m/%d') for i in (0, 1)}
-out = {'codex': [], 'claude': [], 'dirs': [H + '/.codex/sessions/' + d for d in sorted(days)]}
+out = {'codex': [], 'claude': [], 'agy': [], 'dirs': [H + '/.codex/sessions/' + d for d in sorted(days)]}
 # 'only' reads the rollouts it is given and nothing else: a session's own, between shared scans.
 cx = ([] if mode == 'only' else [p for d in days for p in files(H + '/.codex/sessions/' + d + '/rollout-*.jsonl')]) + extra
 for p, st in recent(set(cx)).items():
@@ -547,7 +697,8 @@ if mode == 'all':
     desk = desktop()
     procs = [side(p) or {} for p in files(H + '/.claude/sessions/*.json')]
     held = remote(procs)
-    links, busy = launched(procs)
+    runs = agyruns()
+    links, busy, awake = launched(procs + list(runs.values()))
     # Every chat whose process lives, Desktop's too: a started chat with none has ended, whatever its journal's age.
     living = {d['sessionId'] for d in procs if d.get('sessionId') and alive(d.get('pid'), d.get('procStart'))}
     # Who started whom, kept a day past the child's end: its process is gone then, and a finished run stays under the
@@ -558,12 +709,38 @@ if mode == 'all':
     out['spawned'] = spawned
     # The folder of the process records: its time moves when a chat starts or ends, and only then, so the mod asks for
     # the next scan as soon as a launcher's chat appears rather than within a minute.
-    out['watch'] = out['watch'] + [H + '/.claude/sessions']
+    # So are the folders where Antigravity puts a new conversation and a run of agy its log.
+    out['watch'] = out['watch'] + [H + '/.claude/sessions'] + files(AG + '*/brain') + files(AG + '-cli/log')
     # Every session's Desktop title, so a quiet one that is not listed below still reads its own here.
     out['titles'] = {d['sessionId']: desk[d['sessionId']]['title'] for d in procs if (desk.get(d.get('sessionId')) or {}).get('title')}
+    # Antigravity's conversations: the recent ones, those a living run has open however long their journals have been
+    # quiet, and the quiet ones above them.
+    ag = recent(agyfiles())
+    ag.update(stats(q for i in set(runs) & awake for q in agyfiles(i)))
+    book, add = agybook() if ag else {}, set(ag)
+    while add:
+        add = stats(q for i in {(book.get(p.split('/')[-4]) or {}).get('parent') for p in add} - {None} for q in agyfiles(i))
+        add = {p: st for p, st in add.items() if p not in ag}
+        ag.update(add)
+    for r in filter(None, (talk(p, st, book) for p, st in ag.items())):
+        # An agent works in the process of the conversation that started it, however far up.
+        i = r['id']
+        for _ in range(8):
+            i = i if i in runs else (book.get(i) or {}).get('parent') or i
+        run = runs.get(i) or {}
+        if run.get('model') and not r.get('model'):
+            r['model'], r['effort'] = leveled(run['model'])
+        # A headless run is at work as long as its process lives: its turn waits for the agents and commands it started.
+        # Of a conversation no log names (the app's, one of an older log) nobody can say whether its process lives.
+        r['up'] = i in awake if run else None
+        r['busy'] = bool(r['up'] and (not r.get('over') or run['print'] and i == r['id']))
+        r['log'] = run['log'] if r['up'] else None
+        r['by'], r['shellAt'] = (spawned.get(r['id']) or [None])[0], ((spawned.get(r['id']) or []) + [None] * 3)[2]
+        out['agy'].append(r)
     cl = recent(files(H + '/.claude/projects/*/*.jsonl') + files(H + '/.claude/projects/*/*/subagents/agent-*.jsonl'))
-    # A started chat whose process lives is listed however long its journal has been quiet, as a held one is.
-    cl.update(stats(q for sid in set(held) | set(links) for q in files(H + '/.claude/projects/*/' + sid + '.jsonl')))
+    # A started chat whose process lives is listed however long its journal has been quiet, as a held one is, and so is
+    # the chat that started a listed run of agy.
+    cl.update(stats(q for sid in (set(held) | set(links) | {r['by'] for r in out['agy']}) - set(runs) - {None} for q in files(H + '/.claude/projects/*/' + sid + '.jsonl')))
     add = parents(cl, desk, spawned)
     while add:
         add = stats(add)
@@ -592,22 +769,32 @@ elif me:
     for sid, d in desk.items():
         for p, st in stats(files(H + '/.claude/projects/*/' + sid + '.jsonl') if d['parent'] == me else []).items():
             out['claude'].append(withDesk(parse(p, st, claude), desk))
-    # And the chats its shell started, by the links the scan of all keeps, which come in with the previous scan.
+    # And the chats and the runs of agy its shell started, by the links the scan of all keeps, which come in with the
+    # previous scan.
+    book = None
     for sid, v in (last.get('spawned') or {}).items():
-        for p, st in stats(files(H + '/.claude/projects/*/' + sid + '.jsonl') if isinstance(v, list) and v[:1] == [me] else []).items():
-            r = withDesk(parse(p, st, claude), desk)
-            r['by'], r['busy'], r['up'], r['shellAt'] = me, False, False, (v + [None] * 3)[2]
-            out['claude'].append(r)
+        for p, st in stats(files(H + '/.claude/projects/*/' + sid + '.jsonl') + agyfiles(sid) if isinstance(v, list) and v[:1] == [me] else []).items():
+            if '/brain/' in p:
+                book = agybook() if book is None else book
+            r = talk(p, st, book) if '/brain/' in p else withDesk(parse(p, st, claude), desk)
+            if r:
+                r['by'], r['busy'], r['up'], r['shellAt'] = me, False, False, (v + [None] * 3)[2]
+                out['agy' if '/brain/' in p else 'claude'].append(r)
 out['claude'] = [r for r in out['claude'] if not r.get('copy')]
-# A codex_exec rollout starts within two minutes of the Bash call that launched it.
+# A codex_exec rollout starts within two minutes of the Bash call that launched it, and so does a conversation of agy, in
+# the chat its process descends from where that is known.
 launches = [l for r in out['claude'] for l in r.get('launches') or []]
-for r in out['codex']:
+for r in out['codex'] + out['agy']:
     t = iso(r.get('t0'))
-    near = [l for l in launches if t and iso(l['ts']) and 0 <= t - iso(l['ts']) <= 120 and r.get('originator') == 'codex_exec']
+    kind = 'codex' if r.get('originator') == 'codex_exec' else 'agy' if '-cli/brain/' in r['path'] and not r.get('parent') else None
+    near = [l for l in launches if t and iso(l['ts']) and 0 <= t - iso(l['ts']) <= 120 and l['kind'] == kind and (r.get('by') or '') in l['path']]
     if near:
         r['launch'] = max(near, key=lambda l: iso(l['ts']))
+        # A run of agy over before any scan saw its process still sits under the chat that made the call.
+        if kind == 'agy' and not r['by']:
+            r['by'] = os.path.basename(r['launch']['path'].split('/subagents/')[0]).replace('.jsonl', '')
 # Each worktree's repository, by the folders listed and this chat's own, so a worktree outside .claude/worktrees and
 # .codex/worktrees groups under its project too; a missing folder is looked up no further.
-dirs = {r.get('cwd') for k in ('codex', 'claude') for r in out[k]} | {os.getcwd().replace(os.sep, '/')}
+dirs = {r.get('cwd') for k in ('codex', 'claude', 'agy') for r in out[k]} | {os.getcwd().replace(os.sep, '/')}
 out['repos'] = {c: m for c in dirs if c and os.path.isdir(c) for m in [repo(c)] if m}
 print(json.dumps(out))

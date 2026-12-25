@@ -1,6 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import { REMOTE_MARK, TERM_MARK, WAIT_MARK, WATCH_MARK } from '../hooks/charts'
+import { AGY_MARK, REMOTE_MARK, TERM_MARK, WAIT_MARK, WATCH_MARK } from '../hooks/charts'
 import { BOOT } from '../hooks/register'
 import { SCAN_PY } from '../hooks/scan'
 
@@ -99,6 +99,26 @@ test('a narrowing pane shortens the labels of its two top lines step by step rat
   }
 })
 
+test("with a third family the counters' line gives up its checkboxes too before it wraps, a family switched off staying dimmed", async ($, on) => {
+  const now = Date.now()
+  mock.clock(on, { now })
+  const rec = (path: string, more = {}) => ({ path, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', model: 'm', t0: new Date(now - 60e3).toISOString(), ...more })
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { claude: [rec('/p/s9.jsonl')], codex: [rec('/c/r.jsonl', { id: 'C1' })],
+    agy: [rec('/h/.gemini/antigravity-cli/brain/R1/.system_generated/logs/transcript.jsonl', { id: 'R1', up: true, busy: true })] } } })
+  // On the terminal the three take 55 cells whole, 50 without "Work", 42 by their marks and 36 without the checkboxes.
+  for (const [bodyColumns, work, name, count] of [[55, '3 Work', true, '☑ 1'], [54, '3', true, '☑ 1'], [49, '3', false, '☑ 1'], [41, '3', false, '1']] as const) {
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })
+    await ui.press({ key: 's-all' })
+    const find = async (type: string, q: object) => (await ui.find({ type, ...q } as never)) as { text?: string; props?: { dimColor?: boolean; color?: string } } | undefined
+    expect([(await find('Button', { key: 'cb-running' }))?.text, !!(await find('Text', { text: /^Agy$/ })), (await find('Button', { key: 'cb-agy' }))?.text]).toEqual([work, name, count])
+    await ui.press({ key: 'cb-agy' })
+    expect((await find('Button', { key: 'cb-agy' }))?.props?.dimColor).toBe(true)
+    expect((await find('Text', { text: name ? /^Agy$/ : /^▲$/ }))?.props?.color).toBe('#8a90a0')
+    await ui.press({ key: 'cb-agy' })
+    await ui.unmount()
+  }
+})
+
 test('a narrow pane draws two-line cards', async ($, on) => {
   on('tool.call', () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }) as never)
   await $.tool.call({ tool: 'Bash', command: 'codex exec -m gpt-6-astra "Review the diff please"', description: 'Diff review', run_in_background: true })
@@ -183,7 +203,7 @@ test('the THKG column and the details show the share of the output spent thinkin
   const now = Date.now()
   mock.clock(on, { now })
   const row = (path: string, title: string, reasoning?: number) => ({ path, mtime: now, tokIn: 10, tokOut: 2000, reasoning, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title })
-  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
   const press = async (ui: { find: (q: never) => Promise<unknown>; press: (q: { key: string }) => Promise<unknown> }, title: RegExp) =>
     ui.press({ key: ((await ui.find({ type: 'Button', text: title } as never)) as { key: string }).key })
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -208,7 +228,7 @@ test('TIME is as wide as its longest time, centered on the desktop as the column
   mock.clock(on, { now })
   const row = (path: string, title: string, ago: number, quiet = 0) => ({ path, mtime: now - quiet, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - ago).toISOString(), title })
   // One running for 37 minutes, one quiet for five after 3h15m.
-  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', (3 * 60 + 15) * 60e3, 5 * 60e3)] } } })
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', (3 * 60 + 15) * 60e3, 5 * 60e3)] } } })
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
     await ui.press({ key: 's-all' })
@@ -335,7 +355,7 @@ test('the All scope reuses a fresh scan another chat left in the store', async (
   on('process.run', () => { runs++; return { value: { exitCode: 1, stdout: '', stderr: '' } } as never })
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/s9.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Shared scan row' },
   ] } } })
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
@@ -352,7 +372,7 @@ test("this chat's own session title stands out on a tint", async ($, on) => {
     next({ ...e, value: [main, ...e.value.filter(a => (a as { id: string }).id !== 'main')] })) as never)
   // A fresh All scan holding this session's journal and another chat's.
   mock.clock(on, { now: Date.now() })
-  mock.store(on, { allScan: { v: 7, at: Date.now(), mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 8, at: Date.now(), mins: 15, s: { codex: [], claude: [
     { path: '/p/S1.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Own journal row' },
     { path: '/p/S2.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Other chat row' },
   ] } } })
@@ -478,7 +498,7 @@ test('a chat Remote Control holds open stays listed under its own mark, past the
   const now = Date.now()
   const quiet = { tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 864e5).toISOString(), mtime: now - 3600e3 }
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
     { ...quiet, path: '/p/R.jsonl', title: 'Held chat', entry: 'remote-control', live: true },
     { ...quiet, path: '/p/E.jsonl', title: 'Ended chat', entry: 'remote-control' },
     ...Array.from({ length: 50 }, (_, i) => ({ path: `/p/n${i}.jsonl`, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Newer ' + i })),
@@ -501,7 +521,7 @@ test('among all sessions a quiet session still heads its running subagent, so th
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }) as never)
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/Q.jsonl', mtime: now - 40 * 60e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 3600e3).toISOString(), title: 'Quiet lead' },
     { path: '/p/Q/subagents/agent-b1.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), meta: { description: 'Busy helper' } },
   ] } } })
@@ -534,6 +554,7 @@ function session(on: On) {
     gets: {} as Record<string, number>,
     scan: { codex: [], claude: [], dirs: [DAY], watch: [] } as Record<string, unknown>,
     kin: [] as unknown[],
+    kinAgy: [] as unknown[],
     recs: [] as unknown[],
     modes: () => world.runs.map(r => r[0]!.split(':')[0]!),
     inputs: [] as string[],
@@ -591,7 +612,7 @@ function session(on: On) {
     world.inputs.push(String((e as { init?: { stdin?: string } }).init?.stdin))
     const mode = argv[code + 2]!
     if (mode === 'all') await world.hold
-    const answer = mode === 'ended' ? { done: {}, at: {}, bg: [], recs: world.recs } : mode.startsWith('codex:') ? { codex: [], claude: world.kin } : world.scan
+    const answer = mode === 'ended' ? { done: {}, at: {}, bg: [], recs: world.recs } : mode.startsWith('codex:') ? { codex: [], claude: world.kin, agy: world.kinAgy } : world.scan
     return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } } as never
   })
   return world
@@ -605,7 +626,7 @@ test('a quiet session starts Python for the shared scan once a minute, and for a
   // Load: the shared scan and one look back through the journal.
   await clock.advance(6000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(7)
+  expect((w.store.allScan as { v: number }).v).toBe(8)
   await clock.advance(30000)
   expect(w.runs).toHaveLength(2)
   // A new rollout is read on its own at the next beat.
@@ -725,7 +746,7 @@ test('closing the pane in another chat arrives within twelve seconds, and the st
 test("a chat reads another's fresh scan instead of making its own, and a stale one starts a scan the next chat honors", async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  w.store.allScan = { v: 7, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  w.store.allScan = { v: 8, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['ended'])
@@ -750,7 +771,7 @@ test("a record of another version is left alone: its rows are not drawn and this
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(7)
+  expect((w.store.allScan as { v: number }).v).toBe(8)
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
   await ui.press({ key: 's-all' })
   expect(await ui.find({ text: /Old record row/ } as never)).toBeUndefined()
@@ -778,7 +799,7 @@ test('a change in a child session waits for a scan newer than itself, however fr
 test('a scan that failed leaves the record as it was', async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  const kept = { v: 7, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  const kept = { v: 8, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   w.store.allScan = kept
   w.scan = {}
   await $.session.start(START)
@@ -917,6 +938,59 @@ test("a chat this session's shell started sits under it with a terminal's mark, 
   await ui.unmount()
 })
 
+test("a run of agy this session's shell started has its family's mark, counter and pill, its command's name, and opens in its own CLI", async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bgA1' } }) as never)
+  const mount = (surface: 'desktop' | 'terminal', bodyColumns: number) =>
+    $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })
+  await $.session.start(START)
+  // A list with none of the family has no counter for it.
+  let ui = await mount('desktop', 110)
+  expect(await ui.find({ type: 'Button', key: 'cb-codex' } as never)).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'cb-agy' } as never)).toBeUndefined()
+  await ui.unmount()
+  await $.tool.call({ tool: 'Bash', command: 'python roles.py review', description: 'Review round', run_in_background: true })
+  const dir = '/h/.gemini/antigravity-cli', log = dir + '/log/cli-20261101_101010.log'
+  w.scan.agy = [{
+    path: dir + '/brain/R1/.system_generated/logs/transcript.jsonl', id: 'R1', log, mtime: Date.now(), tokIn: 900, tokOut: 100, reasoning: 60, ctx: 256_000, ctxWindow: 512_000,
+    cwd: '/x/Tool', t0: new Date(Date.now() + 1000).toISOString(), title: 'Role: reviewer', model: 'gemini-4-neon', effort: 'xhigh', by: SID, busy: true, up: true, shellAt: Math.floor(Date.now() / 1000),
+  }]
+  w.disk[log] = [1, start]
+  await clock.advance(3000)
+  ui = await mount('desktop', 110)
+  const marks = async () => ((await ui.findAll({ type: 'Svg' } as never)) as unknown as { props: { alt?: string; source: string } }[]).filter(m => m.props.source.includes(AGY_MARK))
+  // In the launch column and beside the command that started it.
+  expect((await marks()).map(m => m.props.alt)).toEqual(['agy', 'agy'])
+  for (const text of [/^Agy$/, /^ neon-4 $/, /^CLI · bg$/, /^50%$/, /^60%$/]) expect(await ui.find({ type: 'Text', text })).toBeDefined()
+  await ui.press({ key: 'cb-agy' })
+  expect(await ui.find({ type: 'Text', text: /^ neon-4 $/ })).toBeUndefined()
+  await ui.press({ key: 'cb-agy' })
+  await ui.press({ key: ((await ui.findAll({ type: 'Button', text: /^Review round$/ } as never)) as unknown as { key: string }[])[0]!.key })
+  expect(await ui.find({ type: 'Button', text: /Stop/ } as never)).toBeDefined()
+  await ui.press({ key: ((await ui.find({ type: 'Button', text: /CLI$/ } as never)) as { key: string }).key })
+  expect(w.argvs.find(a => a[0] === 'osascript')!.join(' ')).toContain("cd '/x/Tool' && agy --conversation 'R1'")
+  // Its log's last lines, written as it ends, call for a scan at once rather than within a minute.
+  const scans = () => w.modes().filter(m => m === 'all').length
+  await clock.advance(6000)
+  const before = scans()
+  await clock.advance(6000)
+  expect(scans()).toBe(before)
+  w.disk[log] = [2, start + 1]
+  await clock.advance(6000)
+  expect(scans()).toBe(before + 1)
+  await ui.press({ key: 's-all' })
+  expect((await marks()).map(m => m.props.alt)).toContain('agy 1/1')
+  await ui.unmount()
+  // Under this session's own row. In text its mark is a triangle: the command's, and the counter's, which has no room
+  // for the name there.
+  ui = await mount('terminal', 34)
+  await ui.press({ key: 's-proj' })
+  expect(await ui.find({ type: 'Text', text: /^└─ $/ })).toBeDefined()
+  expect((await ui.findAll({ type: 'Text', text: /^▲$/ })).length).toBe(2)
+  await ui.unmount()
+})
+
 test("this session's row takes its thinking from its journal in the shared scan, and the context's write keeps it", async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
@@ -946,10 +1020,11 @@ test("a resumed session's row counts its whole journal, which the load reads bac
   await ui.unmount()
 })
 
-test('with Finished on, a session this one started that went quiet past the shared window is still listed', async ($, on) => {
+test('with Finished on, a session and a run of agy this one started that went quiet past the shared window are still listed', async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
   w.kin = [{ path: '/p/kid.jsonl', mtime: Date.now() - 86400e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: new Date(Date.now() - 2 * 86400e3).toISOString(), title: 'Quiet since yesterday', entry: 'claude-desktop', desktop: { id: 'local_k', kind: 'code', parent: SID } }]
+  w.kinAgy = [{ path: '/h/.gemini/antigravity-cli/brain/R0/.system_generated/logs/transcript.jsonl', id: 'R0', mtime: Date.now() - 3600e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: new Date(Date.now() - 7200e3).toISOString(), title: 'Reviewed an hour ago', model: 'gemini-4-neon', over: true, up: false, by: SID }]
   await $.session.start(START)
   await clock.advance(3000)
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
@@ -958,6 +1033,7 @@ test('with Finished on, a session this one started that went quiet past the shar
   await clock.advance(3000)
   expect(w.modes().filter(m => m === 'codex')).toHaveLength(1)
   expect(await ui.find({ text: /Quiet since yesterday/ } as never)).toBeDefined()
+  expect(await ui.find({ text: /Reviewed an hour ago/ } as never)).toBeDefined()
   await clock.advance(30000)
   expect(w.modes().filter(m => m === 'codex')).toHaveLength(1)
   await ui.unmount()

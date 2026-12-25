@@ -2,21 +2,23 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Agent, Shell, Stats, View } from '../types'
-import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK, WAIT_MARK, WATCH_MARK } from './charts'
+import { AGY_MARK, chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK, WAIT_MARK, WATCH_MARK } from './charts'
 import { STRINGS, type Lang, type Strings } from './i18n'
 import { SCAN_PY } from './scan'
 
 type $ = EngineInterface
+type Family = Agent['family']
 // dirs: the folders a new rollout lands in; watch: the folders of Desktop's records; titles: Desktop's title of each
-// live session, by its id; repos: the repository of each listed folder that is a git worktree.
+// live session, by its id; repos: the repository of each listed folder that is a git worktree; agy: Antigravity's
+// conversations, its CLI's and its app's.
 // records: what Desktop's records say, which the next scan need not read again; it stays with this chat, out of the store.
 // spawned: each chat another chat's shell started → [that chat, when last seen alive, when the shell that started it
 // began], kept a day by the scans. kept: long journals gone quiet, as read, so they are read on when they grow again.
-type Scan = { codex: Rec[]; claude: Rec[]; kept?: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
+type Scan = { codex: Rec[]; claude: Rec[]; agy?: Rec[]; kept?: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
 // The machine-wide scan both tabs draw from, as it lies in the shared store. `v` tells this shape: a chat still on an
 // older mod writes none, a newer one another number, and each scans for itself rather than read the other's.
 type Shared = { v: number; at: number; mins: number; s: Scan }
-const SCHEMA = 7
+const SCHEMA = 8
 type Rec = {
   // more: the scan's time was up before this journal's end, so its counts are short and the next scan goes on.
   path: string; mtime: number; size?: number; more?: boolean; tokIn: number; tokOut: number; cwd?: string; t0?: string
@@ -28,10 +30,13 @@ type Rec = {
   // up: its process lives at all; shellAt: when the shell that started it began, in seconds.
   by?: string | null; busy?: boolean; up?: boolean; shellAt?: number | null
   entry?: string; live?: boolean; meta?: { description?: string; agentType?: string; requestShape?: string; parentAgentId?: string } | null
-  // The `codex exec` calls a Claude journal made: the scanner's own, carried so a cached journal still pairs its runs.
+  // The `codex exec` and `agy` calls a Claude journal made: the scanner's own, carried so a cached journal still pairs its runs.
   launches?: unknown[]
   launch?: { path: string; cmd: string; title?: string; bg: boolean }
   id?: string; parent?: string; kind?: string
+  // Antigravity's: whether its last reply ended the turn, as which agent another conversation started it, and the log
+  // of the living run that has it open.
+  over?: boolean; agent?: string; log?: string | null
   desktop?: { id: string; kind: 'code' | 'work'; cwd?: string; title?: string; parent?: string } | null
   requests?: number; turns?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number; ctx?: number
   ctxWindow?: number; limitPct?: number; limitWindow?: number; branch?: string; tools?: [string, number][]; series?: number[]
@@ -45,6 +50,8 @@ const tick = atom({ plugin: 'agent-radar', key: 'tick' } as const, 0)
 const shells = atom({ plugin: 'agent-radar', key: 'shells' } as const, [] as Shell[])
 
 const CODEX = /(^|[\s;&|(])codex\s+(exec|e)\b/
+// A headless run of agy, not its other subcommands.
+const AGY = /(^|[\s;&|(/])agy\s([^|;&]*\s)?(-p|--print|--prompt|--(in|out)put-format)\b/
 // A headless Claude run is an agent too, not a shell command to list.
 // A command that waits for something: a loop that sleeps between looks, a bare sleep, a tool's own poll or wait.
 const WAITS = /\b(while|until)\b[\s\S]*\bsleep\b|(^|[\s;&|(])sleep\s+\d|\s(poll|wait|watch)(\s|$)/
@@ -78,9 +85,14 @@ let root = ''
 let here = ''
 // The pane's texts, picked by the `language` option when the module loads.
 let t: Strings = STRINGS.en
-// Launcher icons: our own drawn marks for Claude and Codex, the same in the rows and the project pills. The apps'
+// The families in the pane's order, by the names their counters carry; Antigravity goes by its CLI's, the shorter.
+const NAMES: Record<Family, string> = { claude: 'Claude', codex: 'Codex', agy: 'Agy' }
+const FAMILIES = Object.keys(NAMES) as Family[]
+// Their marks in text, for the terminal.
+const GLYPH: Record<Family, string> = { claude: '✳', codex: '◆', agy: '▲' }
+// Launcher icons: our own drawn marks for each family, the same in the rows and the project pills. The apps'
 // icon files blur or turn into a plate at 10-16 px, and drawn marks need no app installed, on any system.
-const MARK: Record<'claude' | 'codex', string> = { claude: CLAUDE_MARK, codex: CODEX_MARK }
+const MARK: Record<Family, string> = { claude: CLAUDE_MARK, codex: CODEX_MARK, agy: AGY_MARK }
 const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MARK, remote: REMOTE_MARK, term: TERM_MARK, watch: WATCH_MARK, wait: WAIT_MARK }).map(([k, m]) =>
   [k, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${m}</svg>`]))
 let home = ''
@@ -139,7 +151,7 @@ let lastProj: Scan | undefined
 // The rollouts it read itself: its own unfinished ones and any new one, read the beat they change.
 let own = new Map<string, Rec>()
 // The sessions it started that went quiet past the shared window, while its Finished rows are on.
-let kin: Rec[] = []
+let kin: Scan = { codex: [], claude: [] }
 // What the last scan read of Desktop's records.
 let records: unknown
 // What its files looked like at the last look: path → size and time.
@@ -174,9 +186,10 @@ export const projectOf = (cwd = '') =>
   cwd.replace(/[\\/]+$/, '').replace(/[\\/]\.(claude|codex)[\\/]worktrees[\\/].*$/, '').split(/[\\/]/).pop() || cwd
 // The same through a scan, which knows the repository of a worktree that lies anywhere else (repo/wt/<branch>).
 const projectIn = (s: Pick<Scan, 'repos'>, cwd = '') => projectOf(s.repos?.[cwd] ?? cwd)
-// A model as the rows show it: Codex's own models without the repeated "codex-" (codex-auto-review → auto-review), so
-// the narrow model column is not spent on an ellipsis. The details keep the full name.
-export const modelLabel = (m = '') => m.replace(/^codex-/, '')
+// A model as the rows show it: Codex's own models without the repeated "codex-" (codex-auto-review → auto-review), and
+// Gemini's by their own names, as Claude's are (gemini-4-neon → neon-4), so the narrow model column is not spent on an
+// ellipsis. The details keep the full name.
+export const modelLabel = (m = '') => m.replace(/^codex-/, '').replace(/^gemini-([\d.]+)-(.+?)(-tiered)?$/, '$2-$1').replace(/^gemini-/, '')
 // The same on a narrowed row, where every cell counts: a word goes down to its capital and the version to its digits,
 // nothing between them, with GPT's name and a trailing date dropped (opus-5-5 → O55, fable-5-2 → F52, gpt-6-astra →
 // 60A, gpt-6.1-sol → 61S, haiku-4-5-20251001 → H45). A lone major version gets its minor, so the version is always
@@ -190,7 +203,7 @@ export const modelShort = (m = '') => {
 }
 // A launch method without the family's name in front (Claude Desktop → Desktop, codex exec · bg → exec · bg), for
 // rows where the family's mark stands beside it.
-export const mechanism = (how: string) => how.replace(/^(Claude Code|Claude|Codex|codex) /, '')
+export const mechanism = (how: string) => how.replace(/^(Claude Code|Claude|Codex|codex|agy) /, '')
 // Without the tenth of a million, for the narrowed token column.
 export const fmtKShort = (n: number) => (n >= 1e6 ? Math.round(n / 1e6) + 'M' : fmtK(n))
 export const fmtK = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n))
@@ -270,7 +283,7 @@ export function taskEnded(text: string): { toolUseId: string; status: string } |
 const endStatus = (st: string) => (ENDED.has(st) ? st : st === 'stopped' ? 'killed' : 'completed')
 const openBg = (a: Agent) => a.id.startsWith('cx:') && !a.rollout && a.how.endsWith(t.bg) && !ENDED.has(a.status)
 // A row read from a journal on disk rather than kept by this session's hooks.
-const scanned = (a: Agent) => a.family === 'claude' && a.id === a.journal
+const scanned = (a: Agent) => a.family !== 'codex' && a.id === a.journal
 
 // Windows paths are one in either separator and either case (c:\ and C:/ alike).
 const pathKey = (p: string) => (os === 'win' ? p.replace(/\//g, '\\').toLowerCase() : p)
@@ -280,6 +293,13 @@ const inRoot = (cwd = '') => {
 }
 const codexStatus = (r: Rec, now: number) =>
   (r.started ?? 0) > 0 && (r.done ?? 0) >= (r.started ?? 0) ? 'completed' : now - r.mtime < 60e3 ? 'running' : 'idle'
+
+// A conversation of Antigravity runs while its process is at work and is over with it, having failed if no reply ended
+// its turn. One open in a terminal with its turn over waits for its person. Where no process is known (the app's
+// conversations) it goes by its journal, as a Codex thread does.
+const agyStatus = (r: Rec, now: number) =>
+  r.busy ? 'running' : r.up === false ? (r.over ? 'completed' : 'failed') : r.up && !r.parent ? 'idle'
+    : r.over ? 'completed' : now - r.mtime < 60e3 ? 'running' : 'idle'
 
 const isRollout = (p: string) => p.includes('/.codex/sessions/')
 // A rollout this session's list has no use for: another project's, nobody here launched it, and no thread above it
@@ -296,7 +316,8 @@ function foreign(s: Scan, rows: Agent[]) {
 
 // The files this session's list hangs on that changed since the last look, told by the file system for a fraction of
 // a Python start: the rollouts of today and yesterday active within the window, the Desktop folder, the journals of
-// the sessions this one started, and the open rollouts wherever they lie (`extra`). A folder of Desktop records takes
+// the sessions this one started (with the log of a run of agy, whose last lines come after its last reply), and the open
+// rollouts wherever they lie (`extra`). A folder of Desktop records takes
 // 6 ms to list, so it is looked at by its own time alone, which any record written moves.
 async function changed($: $, s: Scan, rows: Agent[], extra: string[], now: number) {
   const open = new Set(extra)
@@ -304,7 +325,7 @@ async function changed($: $, s: Scan, rows: Agent[], extra: string[], now: numbe
   for (const d of s.dirs ?? [])
     for (const e of await $.fs.list(d).catch(() => []))
       if (now - e.mtimeMs <= PROJ_MIN * 60e3 || open.has(`${d}/${e.name}`)) cur.set(`${d}/${e.name}`, `${e.size}:${e.mtimeMs}`)
-  for (const p of [...(s.watch ?? []), ...s.claude.map(r => r.path), ...extra]) {
+  for (const p of [...(s.watch ?? []), ...s.claude.map(r => r.path), ...(s.agy ?? []).flatMap(r => (r.log ? [r.path, r.log] : [r.path])), ...extra]) {
     if (cur.has(p)) continue
     const e = await $.fs.stat(p).catch(() => undefined)
     if (e) cur.set(p, `${e.size}:${e.mtimeMs}`)
@@ -337,7 +358,7 @@ async function pollProject($: $) {
   lastProj = ownScan(rec?.s ?? { codex: [], claude: [] }, me, own, extra, now)
   if (here && here !== list.find(a => a.id === 'main')?.project) await upsert($, 'main', { project: here })
   own = new Map(lastProj.codex.filter(r => own.has(r.path)).map(r => [r.path, r]))
-  const { claude, title } = lastProj
+  const { claude, agy = [], title } = lastProj
   if (title && title !== list.find(a => a.id === 'main')?.title) await upsert($, 'main', { title })
   // Once a load: what this session's journal says ended while no hook was listening (a resume, a reload), and the
   // background commands it ran before. The journal is read whole for it, so it has longer than a scan.
@@ -347,16 +368,18 @@ async function pollProject($: $) {
   const view = await read($, viewA)
   if (view.showDone && view.scope === 'proj' && beat - kinBeat >= REFRESH_BEATS) {
     kinBeat = beat
-    kin = (await scan($, 'codex:' + me, PROJ_MIN, [], { codex: [], claude: kin, kept: rec?.s.kept, spawned: rec?.s.spawned })).claude
+    kin = await scan($, 'codex:' + me, PROJ_MIN, [], { codex: [], claude: kin.claude, agy: kin.agy, kept: rec?.s.kept, spawned: rec?.s.spawned })
   }
-  const inScan = new Set(claude.map(r => r.path))
-  const quiet = view.showDone ? kin.filter(r => !inScan.has(r.path)) : []
+  const inScan = new Set([...claude, ...agy].map(r => r.path))
+  const quiet = (l: Rec[] = []) => (view.showDone ? l.filter(r => !inScan.has(r.path)) : [])
   // Desktop sessions this one started sit under it, as Claude Desktop draws them, and so do the chats its shell
-  // started, each named by its command. Such a command is an agent launch: it takes Claude's mark among the others.
+  // started and its runs of agy, each named by its command. Such a command is an agent launch: it takes the family's
+  // mark among the others.
   const sh = await read($, shells)
   // Whatever they started and their subagents hang under them; the rest hang under this session's own row.
-  const [kids, started] = fromShells(claudeRows([...claude, ...quiet], now, lastProj!).map(a => (a.parentId ? a : { ...a, parentId: 'main' })), sh)
-  if (sh.some(s => started.has(s.id) && s.kind !== 'claude')) await update($, shells, l => l.map(s => (started.has(s.id) ? { ...s, kind: 'claude' as const } : s)))
+  const chats = claudeRows([...claude, ...quiet(kin.claude)], now, lastProj!).map(a => (a.parentId ? a : { ...a, parentId: 'main' }))
+  const [kids, started] = fromShells([...chats, ...agyRows([...agy, ...quiet(kin.agy)], chats, now, lastProj!, me)], sh)
+  if (sh.some(s => started.has(s.id) && s.kind !== started.get(s.id))) await update($, shells, l => l.map(s => (started.has(s.id) ? { ...s, kind: started.get(s.id) } : s)))
   const s = lastProj
   const merged = (cur: Agent[]) => withJournal(mergeProject(cur, s, kids, live, past?.done ?? {}, now), [...(rec?.s.claude ?? []), ...(past?.recs ?? [])], me)
   const cur = await read($, agents)
@@ -388,12 +411,17 @@ export function ownScan(s: Scan, me: string, own: Map<string, Rec>, extra: strin
   // Everything under this session: the chats it started, in Desktop or from its shell, those they started in turn,
   // and the subagents of them all. Its own subagents come through the hooks.
   const sidOf = (r: Rec) => r.path.split('/subagents/')[0]!.split('/').pop()!.replace('.jsonl', '')
-  const upOf = new Map(s.claude.filter(r => !r.path.includes('/subagents/')).map(r => [sidOf(r), r.desktop?.parent ?? r.by]))
+  const upOf = new Map([
+    ...s.claude.filter(r => !r.path.includes('/subagents/')).map(r => [sidOf(r), r.desktop?.parent ?? r.by] as const),
+    ...(s.agy ?? []).map(r => [r.id!, r.parent ?? r.by] as const),
+  ])
   const mine = (sid: string, depth = 0): boolean => {
     const up = upOf.get(sid)
     return !!up && (up === me || (depth < 8 && mine(up, depth + 1)))
   }
   const claude = s.claude.filter(r => mine(sidOf(r)))
+  // Its runs of agy, and those nobody here started that are at work in this folder, as such rollouts are listed.
+  const agy = s.agy?.filter(r => mine(r.id!) || (inRoot(r.cwd) && !ENDED.has(agyStatus(r, now))))
   const byPath = new Map(s.codex.map(r => [r.path, r]))
   for (const r of own.values()) {
     const was = byPath.get(r.path)
@@ -408,7 +436,7 @@ export function ownScan(s: Scan, me: string, own: Map<string, Rec>, extra: strin
   }
   const launchers = new Set(claude.map(r => r.path))
   const codex = [...keep].map(r => (r.launch && !launchers.has(r.launch.path) ? { ...r, launch: undefined } : r))
-  return { codex, claude, title: s.titles?.[me], dirs: s.dirs, watch: s.watch, repos: s.repos }
+  return { codex, claude, agy, title: s.titles?.[me], dirs: s.dirs, watch: s.watch, repos: s.repos }
 }
 
 // This session's list after a poll: the hooks' rows brought up to date from the live agents (`live`: id → status) and
@@ -505,7 +533,7 @@ async function endTask($: $, task: string) {
 
 type Past = { done: Record<string, string>; at: Record<string, string>; bg: { id: string; cmd: string; title?: string; ts?: string; timeout?: number }[]; recs?: Rec[] }
 // An agent launch is listed too, under its family's mark.
-export const kindOf = (cmd: string): Shell['kind'] => (CODEX.test(cmd) ? 'codex' : CLAUDE_P.test(cmd) ? 'claude' : WAITS.test(cmd) ? 'wait' : undefined)
+export const kindOf = (cmd: string): Shell['kind'] => (CODEX.test(cmd) ? 'codex' : AGY.test(cmd) ? 'agy' : CLAUDE_P.test(cmd) ? 'claude' : WAITS.test(cmd) ? 'wait' : undefined)
 // Over the budget, the oldest ended commands go first (`drop--` counts them off); running ones stay while any ended remain.
 export function trimShells(list: Shell[]): Shell[] {
   let drop = list.length - MAX_SHELLS
@@ -567,9 +595,9 @@ function claudeRow(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
 }
 
 // The Claude journals as rows: a Desktop session started from another one sits under it, when that one is listed too,
-// and so does a chat another one's shell started.
-function claudeRows(recs: Rec[], now: number, s: Pick<Scan, 'repos'>): Agent[] {
-  const bySid = new Map(recs.map(r => [r.path.split('/').pop()!.replace('.jsonl', ''), r.path]))
+// and so does a chat the shell of another one, or of a run of agy, started.
+function claudeRows(recs: Rec[], now: number, s: Pick<Scan, 'repos' | 'agy'>): Agent[] {
+  const bySid = new Map([...recs, ...(s.agy ?? [])].map(r => [r.id ?? r.path.split('/').pop()!.replace('.jsonl', ''), r.path]))
   return recs.map(r => {
     const row = claudeRow(r, now, s)
     const from = r.desktop?.parent ?? r.by
@@ -578,27 +606,49 @@ function claudeRows(recs: Rec[], now: number, s: Pick<Scan, 'repos'>): Agent[] {
   })
 }
 
+// Antigravity's conversations as rows: an agent under the conversation that started it, a run under the chat whose shell
+// started it (this session's own row for `me`), or under the agent among `claude` whose Bash call named agy, titled as
+// that call was. A run that has yet to reply is listed while its process lives.
+function agyRows(recs: Rec[], claude: Agent[], now: number, s: Pick<Scan, 'repos'>, me?: string): Agent[] {
+  const at = new Map([...recs.map(r => [r.id, r.path] as const), ...claude.flatMap(c => (c.sid ? [[c.sid, c.id] as const] : [])), [me, 'main'] as const])
+  return recs.filter(r => r.up || r.launch || !ranNothing(r)).map(r => {
+    const st = agyStatus(r, now), l = r.launch, up = r.parent ?? r.by
+    return {
+      id: r.path, parentId: claude.find(c => c.id === l?.path)?.id ?? (up ? at.get(up) : undefined),
+      // The app's conversations may have no folder: those make a group of their own.
+      project: projectIn(s, r.cwd) || 'Antigravity',
+      title: l?.title || r.title || projectOf(r.cwd), model: (r.model ?? '').replace(/^claude-/, ''), family: 'agy', effort: r.effort,
+      tokIn: r.tokIn, tokOut: r.tokOut, t0: r.t0 ? Date.parse(r.t0) : r.mtime, t1: st === 'running' ? undefined : r.mtime, status: st, stats: statsOf(r),
+      cwd: r.cwd, sid: r.parent ? undefined : r.id, journal: r.path, cmd: l?.cmd,
+      how: r.parent ? 'Agent' + (r.agent && r.agent !== 'self' ? ' · ' + r.agent : '')
+        : r.path.includes('/antigravity-cli/') ? 'agy CLI' + (l?.bg ? ' · ' + t.bg : '') : 'Antigravity',
+      ...(r.shellAt ? { viaAt: r.shellAt * 1000 } : {}),
+    }
+  })
+}
+
 // The chats this session's shell started take the background command that started each, as a codex run takes its
 // Bash call: its title and command, its task while it runs, so Stop ends the run, and its end. The scanner tells when
 // the shell under this session that the chat descends from began (`viaAt`, to the second): that shell is the Bash
 // call's own, so the command is the one that started then (`at`: when its call came back with a task) and still ran.
 // A command read back from the journal has only the time it was asked for, which a wait for permission parts from
-// its start, so it gets two minutes. A chat a foreground call started has no command here and keeps its own name.
-// Returns the rows and the commands that started one, which are agent launches.
-export function fromShells(kids: Agent[], list: Shell[]): [Agent[], Set<string>] {
-  const started = new Set<string>()
+// its start, so it gets two minutes. A chat a foreground call started has no command here and keeps its own name, and
+// a command that names another family's program is not one of its. A run of agy is told its command the same way.
+// Returns the rows and the commands that started one, which are agent launches, each with the family it started.
+export function fromShells(kids: Agent[], list: Shell[]): [Agent[], Map<string, Family>] {
+  const started = new Map<string, Family>()
   const rows = kids.map(a => {
     const at = a.viaAt
     const s = at === undefined ? undefined : list
-      .filter(x => x.kind !== 'monitor' && x.kind !== 'codex' && (!x.t1 || x.t1 >= at - 2e3))
+      .filter(x => x.kind !== 'monitor' && [undefined, 'wait', a.family].includes(kindOf(x.cmd)) && (!x.t1 || x.t1 >= at - 2e3))
       .map(x => ({ x, d: at - (x.at ?? x.t0) }))
       .filter(({ x, d }) => (x.at ? d >= -6e3 && d <= 2e3 : d >= -2e3 && d <= 120e3))
       .sort((p, q) => Math.abs(p.d) - Math.abs(q.d))[0]?.x
     if (!s) return a
-    started.add(s.id)
+    started.set(s.id, a.family)
     const over = ENDED.has(s.status)
     return {
-      ...a, title: s.title || a.title, cmd: s.cmd, how: 'shell · ' + t.bg, taskId: over ? undefined : s.taskId,
+      ...a, title: s.title || a.title, cmd: s.cmd, how: (a.family === 'agy' ? 'agy CLI · ' : 'shell · ') + t.bg, taskId: over ? undefined : s.taskId,
       ...(over && a.status === 'running' ? { status: s.status, t1: s.t1 ?? a.stats?.lastAt } : {}),
     }
   })
@@ -620,8 +670,9 @@ function codexRows(recs: Rec[], claude: Agent[], now: number, s: Pick<Scan, 'rep
 }
 export function fromScan(s: Scan, now: number): Agent[] {
   const claude = claudeRows(s.claude, now, s)
-  return [...claude, ...codexRows(s.codex, claude, now, s)]
+  return [...claude, ...codexRows(s.codex, claude, now, s), ...agyRows(s.agy ?? [], claude, now, s)]
 }
+const recsOf = (s: Scan) => [...s.claude, ...s.codex, ...(s.agy ?? [])]
 
 // Every chat draws from one machine-wide scan in the shared store, so its cost does not grow with the chats. No chat
 // leads: whoever finds it older than `age` makes the next, leaving a mark the others honor until it is in. It is best
@@ -629,7 +680,7 @@ export function fromScan(s: Scan, now: number): Agent[] {
 // to their ends is due again in seconds, whatever the age asked for.
 async function takeShared($: $, age: number, mins: number) {
   const now = await $.clock.now()
-  const old = (r?: Shared) => !r || r.mins < mins || Math.abs(now - r.at) >= ([...r.s.claude, ...r.s.codex].some(x => x.more) ? AGE.moving : age)
+  const old = (r?: Shared) => !r || r.mins < mins || Math.abs(now - r.at) >= (recsOf(r.s).some(x => x.more) ? AGE.moving : age)
   if (!old(shared)) return shared
   const kept = (await $.store.get('allScan').catch(() => undefined)) as Shared | undefined
   if (kept?.v === SCHEMA) shared = kept
@@ -652,7 +703,7 @@ async function pollAll($: $, soon?: boolean) {
   const all = view.scope === 'all'
   if (!all && soon === undefined) return
   const now = await $.clock.now()
-  const moving = !!shared && [...shared.s.claude, ...shared.s.codex].some(r => now - r.mtime < 60e3)
+  const moving = !!shared && recsOf(shared.s).some(r => now - r.mtime < 60e3)
   const age = all ? (moving ? AGE.moving : AGE.still) : soon ? AGE.moving : AGE.quiet
   const rec = (await inTime($, (sharing ??= takeShared($, age, all && view.showDone ? 120 : ACTIVE_MIN).finally(() => { sharing = undefined })))) ?? shared
   if (!all || !rec) return rec
@@ -679,25 +730,26 @@ export function ordered(list: Agent[]) {
 
 // Dark-first palette from the concept page; status and family read by color alone.
 const C: Record<string, string> = {
-  claude: '#a98bf0', codex: '#3cc4ae', running: '#3fcf7f', waiting: '#e8b23a', idle: '#6c7284', pending: '#e8b23a',
+  claude: '#a98bf0', codex: '#3cc4ae', agy: '#3b78ff', running: '#3fcf7f', waiting: '#e8b23a', idle: '#6c7284', pending: '#e8b23a',
   completed: '#6c7284', failed: '#f06a5f', killed: '#f06a5f', muted: '#8a90a0', work: '#e0a46e', fresh: '#5aa9e6', cache: '#5c6378', rail: '#8a90a066',
 }
-const SOFT: Record<string, string> = { claude: '#a98bf026', codex: '#3cc4ae26', sel: '#a98bf01f' }
+const SOFT: Record<string, string> = { claude: '#a98bf026', codex: '#3cc4ae26', agy: '#3b78ff26', sel: '#a98bf01f' }
 // Boxes have no corner radius of their own: a round border in the fill's own color draws the fill with rounded corners.
 const BAR = '#8a90a01a'
 const ROUND_SEL = { borderStyle: 'round', borderColor: SOFT.sel }
 // The tint behind this chat's own session title: a light blue that also holds on a dark pane.
 const ME = '#5aa9e640'
 // Each project header bar's color: Claude in its logo's orange there, since purple squares already mean max effort.
-const BAR_COLOR = { claude: '#D97757', codex: '#3cc4ae' }
+const BAR_COLOR = { claude: '#D97757', codex: '#3cc4ae', agy: '#3b78ff' }
 // The family filter labels in the header: the family colors a step more saturated, so they hold on a light pane.
-const LABEL = { claude: '#9466ee', codex: '#1fb59b' }
+const LABEL = { claude: '#9466ee', codex: '#1fb59b', agy: '#2f6fe4' }
 // App launchers, written in their logo's color; `mark` when one has its own instead of the family's.
 const APPS: Record<string, { color: string; mark?: string }> = {
   'Claude Desktop': { color: '#D97757' },
   'Claude Code CLI': { color: '#D97757' },
   'Remote Control': { color: '#D97757', mark: 'remote' },
   'Codex Desktop': { color: '#8B8CF8' },
+  Antigravity: { color: '#3b78ff' },
 }
 // A chat another chat's shell started has a terminal's mark instead.
 const markOf = (a: Agent) => ICONS[a.via ? 'term' : APPS[a.how]?.mark ?? a.family]!
@@ -980,12 +1032,11 @@ export const register: Register = (on, options) => {
       : 4 + label.length)
     const setView = (p: Partial<View>) => update($, viewA, v => ({ ...v, ...p }))
     const running = list.filter(a => a.status === 'running').length
-    const nCodex = list.filter(a => a.family === 'codex').length
     const tokIn = list.reduce((s, a) => s + a.tokIn, 0), tokOut = list.reduce((s, a) => s + a.tokOut, 0), tok = tokIn + tokOut
     // The counters double as switches, all on by default: one switched off leaves its agents out of the list.
     // The counts stay those of the whole list.
     const off = new Set(view.off ?? [])
-    const listed = list.filter(a => !off.has(a.family as 'claude' | 'codex') && (!view.runningOnly || a.status === 'running'))
+    const listed = list.filter(a => !off.has(a.family) && (!view.runningOnly || a.status === 'running'))
     // Claude Desktop draws nothing at all past a couple of thousand elements: past MAX_ROWS the oldest ended rows go.
     const keep = new Set([...listed].sort((x, y) => +ENDED.has(x.status) - +ENDED.has(y.status) || (y.live ? now : y.t1 ?? now) - (x.live ? now : x.t1 ?? now))
       .slice(0, MAX_ROWS).map(a => a.id))
@@ -1091,7 +1142,7 @@ export const register: Register = (on, options) => {
     // a square per agent, running in the family's color, the rest gray. When the squares would not fit on the
     // header line, each pill holds two bold numbers instead: running in color, then the others in gray.
     const groupCubes = (list: Agent[], name: string) => {
-      const fams = (['claude', 'codex'] as const).filter(f => list.some(a => a.family === f))
+      const fams = FAMILIES.filter(f => list.some(a => a.family === f))
       // Name, its gap, and per pill its squares plus about five cells of icon, padding and gap; the pane's padding.
       const counts = name.length + 1 + list.length + fams.length * 5 + 4 > cols
       return fams.map(f => {
@@ -1319,8 +1370,8 @@ export const register: Register = (on, options) => {
     // An agent launch carries its family's mark, as in the rows above; a watch an eye, since it looks for something;
     // a command that sleeps and checks until something happens an hourglass; a plain command the prompt. The terminal
     // has no eye or hourglass that every font draws, so there a dotted circle and a clock face stand for them.
-    const kindMark = (s: Shell) => s.kind === 'codex' || s.kind === 'claude'
-      ? (Svg ? <Svg source={ICONS[s.kind]!} alt={s.kind} width={16} height={16} /> : <Text color={C[s.kind]}>{s.kind === 'codex' ? '◆' : '✳'}</Text>)
+    const kindMark = (s: Shell) => s.kind && s.kind in GLYPH
+      ? (Svg ? <Svg source={ICONS[s.kind]!} alt={s.kind} width={16} height={16} /> : <Text color={C[s.kind]}>{GLYPH[s.kind as Family]}</Text>)
       : (s.kind === 'monitor' || s.kind === 'wait') && Svg ? <Svg source={ICONS[s.kind === 'wait' ? 'wait' : 'watch']!} alt={s.kind} width={16} height={16} />
       : <Text color={C.muted}>{s.kind === 'monitor' ? '⊙' : s.kind === 'wait' ? '◔' : '❯'}</Text>
     const shellRows = () => {
@@ -1403,10 +1454,10 @@ export const register: Register = (on, options) => {
         out.push(btn('a-ask', '?', t.btn.status, C.fresh!, () => tool({ tool: 'SendMessage', to: a.id, summary: 'Agent Radar', message: t.askStatus }, t.asked)))
       if (sub && a.prompt && a.atype)
         out.push(btn('a-again', '↻', t.btn.again, C.running!, () => void $.agent.spawn({ prompt: a.prompt!, description: a.title, subagentType: a.atype! }).then(r => say('deny' in r && r.deny ? t.denied + r.deny : t.restarted), err => say(t.failed + String(err).slice(0, 200)))))
-      // The same session opened in its own CLI in Terminal: `claude --resume` or `codex resume`.
-      if (a.sid && a.cwd)
-        out.push(btn('a-cli', '❯_', t.btn.cli, a.family === 'codex' ? C.codex! : C.claude!, () =>
-          terminal(a.cwd!, a.family === 'codex' ? `codex resume ${shq(a.sid!)}` : `claude --resume ${shq(a.sid!)}`, t.inTerminal)))
+      // The same session opened in its own CLI in Terminal. Antigravity's app keeps its conversations apart from agy's.
+      if (a.sid && a.cwd && a.how !== 'Antigravity')
+        out.push(btn('a-cli', '❯_', t.btn.cli, C[a.family]!, () =>
+          terminal(a.cwd!, { claude: 'claude --resume ', codex: 'codex resume ', agy: 'agy --conversation ' }[a.family] + shq(a.sid!), t.inTerminal)))
       if (a.cwd) out.push(btn('a-dir', '🗀', t.btn.folder, C.work!, () => run(opener(a.cwd!), t.folderOpened)))
       if (a.journal) out.push(btn('a-log', '≡', t.btn.logs, C.muted!, () => run(reveal(a.journal!), t.logShown)))
       if (a.cmd) out.push(btn('a-cmd', '⧉', t.btn.cmd, C.muted!, () => copy(a.cmd!, t.launchWhat)))
@@ -1466,7 +1517,7 @@ export const register: Register = (on, options) => {
             ]), t.breakdown)}
             {legend([[t.legend.fresh, fresh, C.fresh!], [t.legend.cacheRead, cr, C.cache!], [t.legend.cacheWrite, cw, C.waiting!], [t.legend.out, sel.tokOut, fam]])}
           </Box>
-          {/* How much of the output went to thinking: the models whose journals count it apart, Claude and Codex both. */}
+          {/* How much of the output went to thinking: the models whose journals count it apart, every family's here. */}
           {st.thinkShare !== undefined && (
             <Box flexDirection="column">
               <Text>
@@ -1560,30 +1611,33 @@ export const register: Register = (on, options) => {
 
     // Counters that filter the list. Running keeps its green circle outside the Button and shows only running agents
     // while pressed, its label on a light green tint;
-    // Claude and Codex each switch their family off and on. The name keeps its color outside the Button (a desktop
-    // draws a Button's text in its own color); the count is the Button, with a checkbox showing the switch. Off, the
-    // name turns gray and the Button dims. On the narrowest pane the family's mark stands for its name.
-    const family = (f: 'claude' | 'codex', name: string, n: number) => (
+    // Claude, Codex and Agy each switch their family off and on, Agy only where the list has any: not everyone has it.
+    // The name keeps its color outside the Button (a desktop draws a Button's text in its own color); the count is the
+    // Button, with a checkbox showing the switch. Off, the name turns gray and the Button dims. On the narrowest pane
+    // the family's mark stands for its name.
+    const tally = FAMILIES.map(f => [f, list.filter(a => a.family === f).length] as const).filter(([f, n]) => n || f !== 'agy')
+    const family = (f: Family, n: number) => (
       <Box key={'c-' + f} flexDirection="row" alignItems="center" gap={1}>
-        {brief < 2 ? <Text bold color={off.has(f) ? C.muted : LABEL[f]}>{name}</Text>
-          : Svg ? <Svg source={ICONS[f]!} alt={name} width={16} height={16} />
-          : <Text bold color={off.has(f) ? C.muted : LABEL[f]}>{f === 'codex' ? '◆' : '✳'}</Text>}
+        {brief < 2 ? <Text bold color={off.has(f) ? C.muted : LABEL[f]}>{NAMES[f]}</Text>
+          : Svg ? <Svg source={ICONS[f]!} alt={NAMES[f]} width={16} height={16} />
+          : <Text bold color={off.has(f) ? C.muted : LABEL[f]}>{GLYPH[f]}</Text>}
         <Button key={'cb-' + f} dimColor={off.has(f)} onPress={() => void update($, viewA, v => ({
           ...v, off: off.has(f) ? (v.off ?? []).filter(x => x !== f) : [...(v.off ?? []), f],
         }))}>
-          {off.has(f) ? '☐ ' : '☑ '}<Text bold>{String(n)}</Text>
+          {brief > 2 ? '' : off.has(f) ? '☐ ' : '☑ '}<Text bold>{String(n)}</Text>
         </Button>
       </Box>
     )
     // The token sums join the counters' line only where they fit on it whole. Counted in cells: the panel's frame and
     // paddings, the dot and its label, each family's name and its count in a Button (`btnW`), the gaps between.
     // A pane too narrow for them shortens its labels step by step rather than wrap a line: the running count loses
-    // its word, the dot beside it saying the same, then each family's name gives way to its two-cell mark.
-    const counter = (nameW: number, n: number) => 1 + nameW + 1 + btnW('☑ ' + n)
+    // its word, the dot beside it saying the same, then each family's name gives way to its two-cell mark, and last the
+    // checkboxes go: a family switched off still has its Button dimmed.
+    const counter = (lv: number, f: Family, n: number) => 1 + (lv < 2 ? NAMES[f].length : 2) + 1 + btnW((lv < 3 ? '☑ ' : '') + n)
     const runLabel = (lv: number) => (lv ? String(running) : t.runningN(running))
-    const countersAt = (lv: number) => 6 + 2 + runLabel(lv).length + counter(lv < 2 ? 6 : 2, list.length - nCodex) + counter(lv < 2 ? 5 : 2, nCodex)
+    const countersAt = (lv: number) => 6 + 2 + runLabel(lv).length + tally.reduce((w, [f, n]) => w + counter(lv, f, n), 0)
     const countersW = countersAt(0)
-    const brief = [0, 1].find(lv => countersAt(lv) <= cols) ?? 2
+    const brief = [0, 1, 2].find(lv => countersAt(lv) <= cols) ?? 3
     // The switches above them the same way: short words first (a hidden count without its word), then the rule goes
     // and the scope's radio marks with it, the chosen one staying primary.
     const head = (lv: number) => {
@@ -1607,7 +1661,7 @@ export const register: Register = (on, options) => {
           backgroundColor={web ? BAR : undefined} borderStyle="round" borderColor={web ? BAR : C.muted}>
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {/* The scope is a choice of one, drawn as radio buttons a space apart with the chosen one primary; finished
-                agents are a switch, drawn as a checkbox like the Claude and Codex counters, set apart by a rule. */}
+                agents are a switch, drawn as a checkbox like the families' counters, set apart by a rule. */}
             <Box key="scope" flexDirection="row" gap={1}>
               <Button key="s-proj" variant={view.scope === 'proj' ? 'primary' : undefined} onPress={() => void setView({ scope: 'proj' })}>
                 {hd.proj}
@@ -1633,8 +1687,7 @@ export const register: Register = (on, options) => {
                 <Button key="cb-running" plain onPress={() => void setView({ runningOnly: !view.runningOnly })}>{runLabel(brief)}</Button>
               </Box>
             </Box>
-            {family('claude', 'Claude', list.length - nCodex)}
-            {family('codex', 'Codex', nCodex)}
+            {tally.map(([f, n]) => family(f, n))}
             {/* Token sums by width: in, out and total on a wide pane, the total alone as it narrows, and nothing once
                 even that would not fit beside the counters, rather than a line of its own. */}
             {showTotal && (

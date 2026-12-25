@@ -1,7 +1,8 @@
 """Self-check of scan.py on fictional journals in a temporary home: quiet parents are read for their active children
 (a session for its subagent, an agent for a nested one, a Codex thread for its child), a chat Remote Control holds
-open stays listed while alive, the cache on stdin spares unchanged journals, one that grew is read on from where the last scan stopped and one its time was not enough for over several, a user line quoting an assistant line is still a turn, 'only' reads the rollouts it is given and the threads above them and nothing else, every live session's Desktop title comes with the scan of all, a session's own scan finds what it started, a Desktop record unchanged is not read again, a thread's name is its last, a git worktree anywhere names its repository, a session's thinking tokens are summed where its replies count them, a load's look back returns each journal read whole, and a chat another chat's shell started hangs under that chat by their processes, a day past its end too. Run: python3 -I tests/scan_test.py"""
-import json, os, subprocess, sys, tempfile, time, datetime
+open stays listed while alive, the cache on stdin spares unchanged journals, one that grew is read on from where the last scan stopped and one its time was not enough for over several, a user line quoting an assistant line is still a turn, 'only' reads the rollouts it is given and the threads above them and nothing else, every live session's Desktop title comes with the scan of all, a session's own scan finds what it started, a Desktop record unchanged is not read again, a thread's name is its last, a git worktree anywhere names its repository, a session's thinking tokens are summed where its replies count them, a load's look back returns each journal read whole, a chat another chat's shell started hangs under that chat by their processes, a day past its end too, and a conversation of
+Antigravity is read from its journal, its database, the list of them and its run's log, under the chat that started it. Run: python3 -I tests/scan_test.py"""
+import calendar, json, os, sqlite3, subprocess, sys, tempfile, time, datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 now = time.time()
@@ -19,8 +20,8 @@ def write(path, lines, mtime, mode='w'):
     os.utime(path, (mtime, mtime))
 
 
-def scan(home, *args, stdin='{}', cwd=None, script=os.path.join(ROOT, 'scan.py')):
-    r = subprocess.run([sys.executable, '-I', script, *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming'}, cwd=cwd)
+def scan(home, *args, stdin='{}', cwd=None, script=os.path.join(ROOT, 'scan.py'), path=''):
+    r = subprocess.run([sys.executable, '-I', script, *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming', 'PATH': path + os.environ['PATH']}, cwd=cwd)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -37,6 +38,26 @@ def started(pid):
     k.GetProcessTimes(h, *map(c.byref, t))
     k.CloseHandle(h)
     return str(t[0].value)
+
+
+def pair():
+    # Two processes, the second started by the first: a chat's, and what runs in its shell.
+    tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]); print(c.pid, flush=True); time.sleep(600)'],
+                            stdout=subprocess.PIPE, text=True)
+    return tree, int(tree.stdout.readline())
+
+
+def end(tree, kid):
+    tree.kill()
+    tree.wait()
+    os.kill(kid, 9)
+
+
+def record(*fields):
+    # A binary record as Antigravity keeps them (protobuf): numbers and nested records by field number.
+    def num(n):
+        return bytes([n & 127 | 128]) + num(n >> 7) if n > 127 else bytes([n])
+    return b''.join(num(k << 3) + num(v) if isinstance(v, int) else num(k << 3 | 2) + num(len(v)) + v for k, v in fields)
 
 
 def iso(t):
@@ -218,9 +239,7 @@ with tempfile.TemporaryDirectory() as home:
     # while its process lives however quiet, its starter with it, at work as its record says; kept under the starter
     # once it ends, by the links the next scan is given, for a day; and found by the starter's own scan.
     born = time.time()
-    tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]); print(c.pid, flush=True); time.sleep(600)'],
-                            stdout=subprocess.PIPE, text=True)
-    kid = int(tree.stdout.readline())
+    tree, kid = pair()
     try:
         write(P + 'L0.jsonl', [user, reply], OLD)
         write(P + 'L1.jsonl', [user, reply], OLD)
@@ -243,9 +262,7 @@ with tempfile.TemporaryDirectory() as home:
         json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': began}, open(home + '/.claude/sessions/6.json', 'w'))
         assert list(scan(home, 'all', '15')['spawned']) == ['L1'], began
     finally:
-        tree.kill()
-        tree.wait()
-        os.kill(kid, 9)
+        end(tree, kid)
     for f in ('5', '6'):
         os.remove(home + '/.claude/sessions/' + f + '.json')
     write(P + 'L1.jsonl', [user, reply], FRESH)
@@ -256,6 +273,142 @@ with tempfile.TemporaryDirectory() as home:
     assert next(r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': stale}))['claude'] if r['path'].endswith('/L1.jsonl'))['by'] is None
     own = scan(home, 'codex:L0', '5', stdin=json.dumps({'spawned': run['spawned']}))['claude']
     assert [(r['path'].split('/')[-1], r['by'], r['up'], r['shellAt']) for r in own] == [('L1.jsonl', 'L0', False, run['spawned']['L1'][2])], own
+    # Antigravity. A run of its CLI: the journal's counts, what they leave out from the database (a reply's thinking, the
+    # longest context), the folder from the list of conversations, the model's effort from the end of its name.
+    A = home + '/.gemini/antigravity'
+    RUN, SUB, APP = ('%08d-0000-4000-8000-000000000000' % n for n in (1, 2, 3))
+    def journal(i, lines, mtime, where='-cli', mode='w'):
+        write(A + where + '/brain/' + i + '/.system_generated/logs/transcript.jsonl', lines, mtime, mode)
+    def step(kind, at, **k):
+        return {'step_index': 0, 'source': 'MODEL', 'type': kind, 'status': 'DONE', 'created_at': iso(at)[:19] + 'Z', **k}
+    def said(at, new, cached, out, **k):
+        return step('PLANNER_RESPONSE', at, model='gemini-4-neon-xhigh', input_tokens=new, cache_read_tokens=cached, output_tokens=out, **k)
+    # As Antigravity keeps them: changes go to a log beside the database, gone once the last who has it open closes it
+    # (Apple's own SQLite leaves it, so it is taken away here).
+    def base(name):
+        os.makedirs(os.path.dirname(A + name), exist_ok=True)
+        db = sqlite3.connect(A + name, isolation_level=None)
+        db.execute('PRAGMA journal_mode=WAL')
+        return db
+    def rest(db):
+        name = db.execute('PRAGMA database_list').fetchone()[2]
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        db.close()
+        for tail in ('-wal', '-shm'):
+            if os.path.exists(name + tail):
+                os.remove(name + tail)
+    def think(i, idx, out, thought):
+        db = base('-cli/conversations/' + i + '.db')
+        db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob)')
+        used, limits = record((2, 9), (3, out), (9, thought)), record((10, record((4, 512000))))
+        db.execute('REPLACE INTO gen_metadata VALUES (?, ?)', (idx, record((1, record((4, used), (9, limits))))))
+        return db
+    asked = step('USER_INPUT', FRESH - 60, content='<USER_REQUEST>\nReview the parser\nand say why\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow')
+    call = {'tool_calls': [{'name': 'run_command', 'args': {}}]}
+    journal(RUN, [asked, said(FRESH - 50, 100, 0, 50, **call), step('GENERIC', FRESH - 40)], FRESH)
+    rest(think(RUN, 0, 50, 20))
+    os.makedirs(A + '-cli/log')
+    db = base('-cli/conversation_summaries.db')
+    db.execute('CREATE TABLE conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, agent_name)')
+    db.executemany('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)', [
+        (RUN, '', '["file:///x/My%20Proj\\u0026Co","file:///x/Other"]', '', ''), (SUB, '', '["file:///x/My%20Proj\\u0026Co"]', RUN, 'image-generator')])
+    rest(db)
+    conv = lambda o: {r['id']: r for r in o['agy']}
+    first = scan(home, 'all', '15')
+    r = conv(first)[RUN]
+    assert (r['title'], r['cwd'], r['model'], r['effort'], r['turns'], r['requests']) == ('Review the parser', '/x/My Proj&Co', 'gemini-4-neon', 'xhigh', 1, 1), r
+    assert (r['tokIn'], r['tokOut'], r['cacheRead'], r['ctx'], r['reasoning'], r['ctxWindow'], r['tools']) == (100, 50, 0, 100, 20, 512000, [['run_command', 1]]), r
+    # Nobody can tell whether it runs: no log names it. The folders where a new one shows up are looked at.
+    assert (r['up'], r['busy'], r['over'], r['by']) == (None, False, False, None), r
+    assert {A + '-cli/brain', A + '-cli/log'} <= set(first['watch']), first['watch']
+    # A look leaves nothing beside a database at rest.
+    assert not [f for f in os.listdir(A + '-cli/conversations') + os.listdir(A + '-cli') if '.db-' in f]
+    # It is read on from where the last scan stopped, the newest record again, which may have been half written then, and
+    # out of a database its run holds open, too. A reply that failed ends no turn.
+    rest(think(RUN, 0, 50, 25))
+    held = think(RUN, 1, 30, 10)
+    journal(RUN, [said(FRESH - 20, 10, 100, 30), dict(said(FRESH - 10, 5, 110, 0), status='ERROR')], now - 5, mode='a')
+    then = scan(home, 'all', '15', stdin=json.dumps(first))
+    r = conv(then)[RUN]
+    assert (r['tokIn'], r['tokOut'], r['cacheRead'], r['ctx'], r['reasoning'], r['requests'], r['over']) == (325, 80, 210, 115, 35, 3, False), r
+    rest(held)
+    journal(RUN, [said(FRESH, 1, 1, 1)], now - 4, mode='a')
+    assert conv(scan(home, 'all', '15', stdin=json.dumps(then)))[RUN]['over']
+    # A run that works: found by its log, which names its process, under the chat whose shell started it, however long
+    # its journal has been quiet, that chat with it. A headless one is at work until its process ends, though its turn
+    # looks over: it waits for the agents it started, which work in its process. Before the first reply the log names the model.
+    journal(RUN, [asked, said(OLD, 1, 1, 1)], OLD)
+    journal(SUB, [step('SYSTEM_MESSAGE', FRESH, content='sender=x content=Draw a cup\n</SYSTEM_MESSAGE>')], FRESH)
+    write(P + 'G0.jsonl', [user, reply], OLD)
+    tree, kid = pair()
+    try:
+        json.dump({'sessionId': 'G0', 'pid': tree.pid, 'hostSessionId': 'local_g0'}, open(home + '/.claude/sessions/8.json', 'w'))
+        at = started(kid)
+        at = int(at) // 10 ** 7 - 11644473600 if sys.platform == 'win32' else calendar.timegm(time.strptime(at, '%a %b %d %H:%M:%S %Y'))
+        def log(began, text='Print mode: starting (promptLength=5, model="gemini-4-neon-low", conversationID="")\nCreated conversation ' + RUN):
+            for f in os.listdir(A + '-cli/log'):
+                os.remove(A + '-cli/log/' + f)
+            path = A + '-cli/log/cli-' + time.strftime('%Y%m%d_%H%M%S', time.localtime(began)) + '.log'
+            write(path, 'Starting language server process with pid %d\n%s\n' % (kid, text), OLD)
+            return path
+        path = log(at)
+        run = scan(home, 'all', '15')
+        r, sub = conv(run)[RUN], conv(run)[SUB]
+        assert (r['by'], r['up'], r['busy'], r['over'], r['log']) == ('G0', True, True, True, path), r
+        assert 'G0.jsonl' in [c['path'].split('/')[-1] for c in run['claude']] and r['shellAt'], run['claude']
+        assert (sub['title'], sub['parent'], sub['agent'], sub['up'], sub['busy'], sub['by'], sub['model'], sub['effort']) == ('Draw a cup', RUN, 'image-generator', True, True, None, 'gemini-4-neon', 'low'), sub
+        # With no table of processes (ps failed, or a busy machine kept it waiting) it is not taken for over.
+        if sys.platform != 'win32':
+            write(home + '/bin/ps', '#!/bin/sh\nexit 1\n', now)
+            os.chmod(home + '/bin/ps', 0o755)
+            r = conv(scan(home, 'all', '15', stdin=json.dumps({'spawned': run['spawned']}), path=home + '/bin:'))[RUN]
+            assert (r['up'], r['busy'], r['by']) == (True, True, 'G0'), r
+        # Its process alone keeps it listed, with no agent at work under it.
+        os.utime(A + '-cli/brain/' + SUB + '/.system_generated/logs/transcript.jsonl', (OLD, OLD))
+        assert sorted(conv(scan(home, 'all', '15'))) == [RUN]
+        os.utime(A + '-cli/brain/' + SUB + '/.system_generated/logs/transcript.jsonl', (FRESH, FRESH))
+        # One open in a terminal waits for its person once its turn is over; a resumed one is named by its id alone.
+        log(at, 'Print mode: starting (promptLength=5, model="", conversationID="%s")' % RUN)
+        assert conv(scan(home, 'all', '15'))[RUN]['busy']
+        log(at, 'Streaming conversation ' + RUN)
+        r = conv(scan(home, 'all', '15'))[RUN]
+        assert (r['up'], r['busy']) == (True, False), r
+        # A process that began after the log was is not that run's: its id went to it later. One that took long to open
+        # its log is.
+        log(at - 3600)
+        assert conv(scan(home, 'all', '15'))[SUB]['up'] is False
+        log(at + 60)
+        assert conv(scan(home, 'all', '15'))[SUB]['up']
+        path = log(at)
+    finally:
+        end(tree, kid)
+    os.remove(home + '/.claude/sessions/8.json')
+    # Its process gone, it is over, and stays under the chat that started it; that chat's own scan finds it too.
+    os.utime(path, (FRESH, FRESH))
+    journal(RUN, [asked, said(FRESH, 1, 1, 1)], FRESH)
+    after = conv(scan(home, 'all', '15', stdin=json.dumps({'spawned': run['spawned']})))[RUN]
+    assert (after['by'], after['up'], after['busy'], after['log'], after['shellAt']) == ('G0', False, False, None, run['spawned'][RUN][2]), after
+    own = scan(home, 'codex:G0', '5', stdin=json.dumps({'spawned': run['spawned']}))
+    assert [(r['id'], r['by'], r['cwd'], r['up']) for r in own['agy']] == [(RUN, 'G0', '/x/My Proj&Co', False)], own['agy']
+    # A run nobody saw at work sits under the chat whose Bash call named agy up to two minutes before, and takes its
+    # words; a call of another program of agy's, or of another family's, is not one.
+    bash = lambda at, cmd, **k: dict(reply, timestamp=iso(at), message={'id': 'b' + cmd, 'content': [{'type': 'tool_use', 'name': 'Bash', 'input': {'command': cmd, **k}}]})
+    write(P + 'G0.jsonl', [user, bash(FRESH - 65, 'agy models'), bash(FRESH - 64, 'agy --model gemini-4-neon-high -p "review"', description='Parser review'), bash(FRESH - 62, 'codex exec "x"')], FRESH)
+    r = conv(scan(home, 'all', '15'))[RUN]
+    assert (r['by'], r['launch']['title'], r['launch']['cmd'][:4], r['launch']['bg']) == ('G0', 'Parser review', 'agy ', False), r
+    # The app's conversations lie in a folder of their own and are no one's run.
+    long = 'Look through every folder of the shop for leftovers of the old checkout and list them'
+    journal(APP, [dict(asked, content=long), said(FRESH, 1, 1, 1)], FRESH, where='')
+    r = conv(scan(home, 'all', '15'))[APP]
+    assert (r['by'], r['up'], r['over'], r.get('launch'), r.get('reasoning')) == (None, None, True, None, None), r
+    # A long request gives its title as many words as fit, or its first sentence.
+    assert r['title'] == 'Look through every folder of the shop for leftovers of the…', r['title']
+    journal(APP, [dict(asked, content='<USER_REQUEST>\nRole: reviewer, read-only. ' + long), said(FRESH, 1, 1, 1)], FRESH, where='')
+    assert conv(scan(home, 'all', '15'))[APP]['title'] == 'Role: reviewer, read-only'
+    # One whose files changed their shape is left out, and takes no other row along.
+    journal(APP, [asked, said(FRESH, 1, 1, 1, tool_calls=5)], FRESH, where='')
+    odd = scan(home, 'all', '15')
+    assert sorted(conv(odd)) == [RUN, SUB] and odd['claude'], sorted(conv(odd))
     # A chat forked from another starts as a copy of that chat's journal and of its subagents' journals, their lines
     # still naming the chat they were written in. The fork begins at its own first line and counts its own tokens;
     # a copied subagent is no agent of it, one it ran itself is.

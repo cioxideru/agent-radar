@@ -4,7 +4,8 @@ export type Agent = {
   project: string
   title: string
   model: string
-  family: 'claude' | 'codex'
+  // agy: Antigravity, its CLI's runs and its app's conversations.
+  family: 'claude' | 'codex' | 'agy'
   effort?: string
   tokIn: number
   tokOut: number
@@ -25,7 +26,8 @@ export type Agent = {
   // Started by another chat's shell command (a launcher script, `claude -p` in a Bash call), not by its Agent tool:
   // drawn with a terminal's mark.
   via?: 'shell'
-  // When the shell of that command began, as the process table tells it: what pairs the row with the command.
+  // When the shell of that command began, as the process table tells it: what pairs the row with the command. A run of
+  // agy has it too, under its own mark.
   viaAt?: number
   stats?: Stats
 }
@@ -48,7 +50,7 @@ export type Stats = {
   lastAt?: number
 }
 
-// A background command of this session: a build, a watcher, a wait, or an agent launch (`codex exec`, `claude -p`).
+// A background command of this session: a build, a watcher, a wait, or an agent launch (`codex exec`, `claude -p`, `agy -p`).
 export type Shell = {
   id: string
   cmd: string
@@ -63,7 +65,7 @@ export type Shell = {
   until?: number
   // What it is, for its mark: an agent launch by family, a Monitor watch, a command that sleeps and checks until
   // something happens, or a plain shell command (absent).
-  kind?: 'codex' | 'claude' | 'monitor' | 'wait'
+  kind?: Agent['family'] | 'monitor' | 'wait'
 }
 
 export type View = {
@@ -76,7 +78,7 @@ export type View = {
   // Only running agents instead of all of them.
   runningOnly?: boolean
   // Families switched off in the pane: their agents are left out of the list.
-  off?: ('claude' | 'codex')[]
+  off?: Agent['family'][]
   confirm?: string
   note?: string
   // The background commands section folded (open by default), and the command whose details are open.

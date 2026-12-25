@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, sparkline, stackBar } from '../hooks/charts'
 
 import type { Agent, Shell } from '../types'
-import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, psq, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, winPath, withJournal } from '../hooks/register'
+import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, kindOf, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, psq, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, winPath, withJournal } from '../hooks/register'
 
 test('parses a codex exec command line', () => {
   const p = parseCodex(`codex exec -m gpt-6-astra -c model_reasoning_effort=max -s read-only "Review the PaymentService diff"`)
@@ -27,8 +27,12 @@ test('maps worktrees to their project', () => {
   expect(modelShort('o4-mini')).toBe('O4M')
   expect(modelShort('codex')).toBe('codex')
   expect(modelShort('o3')).toBe('o3')
+  // Gemini's go by their own names, the version after, as Claude's do.
+  expect([modelLabel('gemini-4-neon'), modelLabel('gemini-4-hydrogen-tiered'), modelLabel('gemini-helium')]).toEqual(['neon-4', 'hydrogen-4', 'helium'])
+  expect([modelShort('gemini-4-neon'), modelShort('gemini-4-hydrogen-tiered'), modelShort('gemini-3.5-pro')]).toEqual(['N40', 'H40', 'P35'])
   expect(mechanism('codex exec · bg')).toBe('exec · bg')
   expect(mechanism('Claude Code CLI')).toBe('CLI')
+  expect(mechanism('agy CLI · bg')).toBe('CLI · bg')
   expect(mechanism('Agent · Explore')).toBe('Agent · Explore')
 })
 
@@ -308,7 +312,7 @@ test("a chat another chat's shell started sits under it with a terminal's mark, 
   const [kids, started] = fromShells([{ ...row, parentId: 'main' }, lone], sh)
   expect([kids[0]!.title, kids[0]!.cmd, kids[0]!.how, kids[0]!.taskId]).toEqual(['Executor round', 'python launcher.py start', 'shell · bg', 'b2'])
   expect(kids[1]).toEqual(lone)
-  expect([...started]).toEqual(['tu2'])
+  expect([...started]).toEqual([['tu2', 'claude']])
   // A chat a foreground call started has no command of its own among them: the server keeps its name, its task and
   // its mark, and Stop on the chat's row is not there to end it.
   const [alone, none] = fromShells([row], [sh[3]!])
@@ -323,6 +327,51 @@ test("a chat another chat's shell started sits under it with a terminal's mark, 
   // Its command ended: the run is over with it, and there is no task left to stop.
   const over = fromShells([row], sh.map(s => ({ ...s, status: 'killed', t1: now - 10e3 })))[0][0]!
   expect([over.status, over.t1, over.taskId]).toEqual(['killed', now - 10e3, undefined])
+})
+
+test('a run of agy sits under the chat whose shell started it, its own agent under it, each at work as its process and its last reply tell', () => {
+  const now = Date.parse('2026-10-16T12:00:00Z')
+  const at = (ms: number) => new Date(now - ms).toISOString()
+  const journal = (id: string, where = '-cli') => `/h/.gemini/antigravity${where}/brain/${id}/.system_generated/logs/transcript.jsonl`
+  const rec = (id: string, more = {}) => ({ path: journal(id), id, mtime: now - 300e3, tokIn: 10, tokOut: 4, cwd: '/x/Proj', model: 'gemini-4-neon', effort: 'xhigh', t0: at(900e3), title: id, ...more })
+  const lead = { path: '/p/lead.jsonl', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', title: 'Lead', t0: at(3600e3) }
+  const run = rec('Run', { by: 'lead', up: true, busy: true, reasoning: 3, shellAt: (now - 901e3) / 1000 })
+  const sub = rec('Sub', { parent: 'Run', agent: 'image-generator', up: true, busy: true })
+  // A chat its shell started in turn, and one of the app's.
+  const deep = { ...lead, path: '/p/deep.jsonl', title: 'Deep', by: 'Run', up: true }
+  const app = rec('App', { path: journal('App', ''), cwd: '/x/Other', t0: at(60e3), over: true, up: null })
+  const s = { codex: [], claude: [lead, deep], agy: [run, sub, app] }
+  const rows = fromScan(s, now)
+  expect(ordered(rows).map(r => r.guide + r.a.title)).toEqual(['Lead', '└─ Run', '   ├─ Deep', '   └─ Sub', 'App'])
+  const by = (title: string) => rows.find(a => a.title === title)!
+  expect([by('Run').how, by('Sub').how, by('App').how]).toEqual(['agy CLI', 'Agent · image-generator', 'Antigravity'])
+  // Quiet for minutes through a long command it still runs, under its family's mark and not a terminal's.
+  expect([by('Run').family, by('Run').status, by('Run').t1, by('Run').via, by('Run').stats!.thinkShare]).toEqual(['agy', 'running', undefined, undefined, 0.75])
+  // An agent has no conversation of its own to open.
+  expect([by('Run').sid, by('Sub').sid]).toEqual(['Run', undefined])
+  const status = (more: object) => fromScan({ codex: [], claude: [], agy: [rec('Run', more)] }, now)[0]!.status
+  expect(status({ up: false, busy: false, over: true })).toBe('completed')
+  expect(status({ up: false, busy: false, over: false, mtime: now })).toBe('failed')
+  expect(status({ up: true, busy: false, over: true })).toBe('idle')
+  expect(fromScan({ codex: [], claude: [], agy: [rec('App', { cwd: undefined })] }, now)[0]!.project).toBe('Antigravity')
+  // Of the app's nobody knows the process: its journal tells, as a Codex thread's does.
+  expect([status({ up: null, over: true }), status({ up: null, over: false, mtime: now }), status({ up: null, over: false })]).toEqual(['completed', 'running', 'idle'])
+  // A run with no reply yet is listed while its process lives; one that never had any is no agent.
+  const bare = { model: undefined, tokIn: 0, tokOut: 0 }
+  expect([fromScan({ codex: [], claude: [], agy: [rec('New', { ...bare, up: true, busy: true })] }, now).length, fromScan({ codex: [], claude: [], agy: [rec('New', bare)] }, now).length]).toEqual([1, 0])
+  // This session's share: what it started and their agents, over or not, and a stranger's only while that is at work.
+  const v = ownScan({ ...s, agy: [run, rec('Past', { by: 'lead', up: false, over: true }), sub, rec('Theirs', { by: 'other', up: true, busy: true }), rec('Done', { by: 'other', up: false, over: true })] }, 'lead', new Map(), [], now)
+  expect([v.claude.map(r => r.title), v.agy!.map(r => r.id)]).toEqual([['Deep'], ['Run', 'Past', 'Sub', 'Theirs']])
+  // The command whose shell it descends from names it, and is an agy launch from then on. One that names Codex began
+  // the same second and started no run of agy.
+  const sh: Shell[] = [
+    { id: 'tu1', cmd: 'codex exec "x"', title: 'Codex round', t0: now - 901e3, at: now - 901e3, status: 'running', taskId: 'b1', kind: 'codex' },
+    { id: 'tu2', cmd: 'python roles.py review', title: 'Review round', t0: now - 902e3, at: now - 900e3, status: 'running', taskId: 'b2' },
+  ]
+  const [kids, started] = fromShells([by('Run')], sh)
+  expect([kids[0]!.title, kids[0]!.cmd, kids[0]!.how, kids[0]!.taskId]).toEqual(['Review round', 'python roles.py review', 'agy CLI · bg', 'b2'])
+  expect([...started]).toEqual([['tu2', 'agy']])
+  expect([kindOf('agy -p "draw a cup"'), kindOf('cat p.txt | ~/.local/bin/agy --no-server --output-format stream-json'), kindOf('agy models')]).toEqual(['agy', 'agy', undefined])
 })
 
 test('past the budget the oldest ended commands go first; running ones stay', () => {
