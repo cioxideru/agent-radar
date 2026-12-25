@@ -11,7 +11,13 @@ export type Agent = {
   tokOut: number
   t0: number
   t1?: number
+  // The engine's words for an agent, and `asks` for a chat that waits for its person.
   status: string
+  // When a chat's present state began: its time counts from there. A run and an agent have none, their time being that
+  // of the whole job.
+  since?: number
+  // What a chat that `asks` waits for, in the engine's words.
+  asks?: string
   how: string
   cmd?: string
   rollout?: string
@@ -77,6 +83,8 @@ export type View = {
   collapsed?: string[]
   // Only running agents instead of all of them.
   runningOnly?: boolean
+  // Only the chats that wait for their person, among all sessions; the two exclude each other.
+  asksOnly?: boolean
   // Families switched off in the pane: their agents are left out of the list.
   off?: Agent['family'][]
   confirm?: string
@@ -90,6 +98,7 @@ export type View = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'agent-radar': { agents: Agent[]; others: Agent[]; view: View; tick: number; shells: Shell[] }
+    // asks: the other chats on this machine that wait for their person, by their journals.
+    'agent-radar': { agents: Agent[]; others: Agent[]; view: View; tick: number; shells: Shell[]; asks: string[] }
   }
 }

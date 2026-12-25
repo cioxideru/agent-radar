@@ -2,7 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import { chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, sparkline, stackBar } from '../hooks/charts'
 
 import type { Agent, Shell } from '../types'
-import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, kindOf, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, psq, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, winPath, withJournal } from '../hooks/register'
+import { STRINGS } from '../hooks/i18n'
+import { asq, ctxColor, effCode, fmtT, fromScan, fromShells, handoffUrl, kindOf, mechanism, mergeProject, modelLabel, modelShort, ordered, ownScan, parseCodex, pastShells, projectOf, psq, ranNothing, shq, taskEnded, thinkColor, thinkShare, trimShells, winPath, withJournal, withState } from '../hooks/register'
 
 test('parses a codex exec command line', () => {
   const p = parseCodex(`codex exec -m gpt-6-astra -c model_reasoning_effort=max -s read-only "Review the PaymentService diff"`)
@@ -43,7 +44,7 @@ test('builds a tree from a disk scan: subagent under its session, codex done', (
       { path: '/p/s1.jsonl', mtime: now - 5e3, tokIn: 100, tokOut: 10, cwd: '/x/Proj', t0: '2026-10-16T11:00:00Z', model: 'claude-opus-5-5', entry: 'cli' },
       { path: '/p/s1/subagents/agent-a.jsonl', mtime: now - 5e3, tokIn: 5, tokOut: 1, cwd: '/x/Proj', meta: { description: 'Audit', agentType: 'Explore', requestShape: 'background' } },
     ],
-    codex: [{ path: '/c/r.jsonl', mtime: now - 600e3, tokIn: 7, tokOut: 3, cwd: '/x/Proj', originator: 'codex_exec', started: 1, done: 1, model: 'gpt-6-astra', effort: 'xhigh' }],
+    codex: [{ path: '/c/r.jsonl', mtime: now - 600e3, tokIn: 7, tokOut: 3, cwd: '/x/Proj', originator: 'codex_exec', over: true, model: 'gpt-6-astra', effort: 'xhigh' }],
   }, now)
   const tree = ordered(rows)
   const sub = rows.find(r => r.title === 'Audit')!
@@ -217,8 +218,8 @@ test("this session's poll: a child thread under the run launched here, a child s
   const s = { claude: [], codex: [
     { path: '/c/run.jsonl', id: 'T1', mtime: now, tokIn: 5, tokOut: 2, cwd: '/x/Proj', t0: at(50e3), originator: 'codex_exec', model: 'gpt-6' },
     { path: '/c/child.jsonl', id: 'T2', parent: 'T1', kind: 'guardian_review', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: at(40e3), originator: 'codex_exec', model: 'gpt-6' },
-    { path: '/c/kidrun.jsonl', id: 'T3', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: at(700e3), originator: 'codex_exec', model: 'gpt-6', started: 1, done: 1, launch: { path: '/p/kid.jsonl', cmd: 'codex exec z', title: 'Kid review', bg: false } },
-    { path: '/c/stranger.jsonl', id: 'T4', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: at(700e3), originator: 'Codex Desktop', model: 'gpt-6', started: 1, done: 1 },
+    { path: '/c/kidrun.jsonl', id: 'T3', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: at(700e3), originator: 'codex_exec', model: 'gpt-6', over: true, launch: { path: '/p/kid.jsonl', cmd: 'codex exec z', title: 'Kid review', bg: false } },
+    { path: '/c/stranger.jsonl', id: 'T4', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: at(700e3), originator: 'Codex Desktop', model: 'gpt-6', over: true },
     { path: '/c/idle.jsonl', id: 'T5', mtime: now - 120e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: at(700e3), originator: 'Codex Desktop', model: 'gpt-6' },
   ] }
   const out = mergeProject([cx, early], s, [kid], new Map(), {}, now)
@@ -284,16 +285,16 @@ test("a chat another chat's shell started sits under it with a terminal's mark, 
   // Its journal names Desktop as its entry (a launcher run from Desktop passes it on), and it has been quiet five
   // minutes through a long tool call, while its process says it is at work.
   const lead = { path: '/p/lead.jsonl', mtime: now - 600e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', title: 'Lead', t0: at(3600e3) }
-  const run = { path: '/q/run.jsonl', mtime: now - 300e3, tokIn: 1, tokOut: 1, cwd: '/x/Tool', t0: at(900e3), entry: 'claude-desktop', by: 'lead', busy: true, up: true, shellAt: (now - 900e3) / 1000 }
-  const rows = fromScan({ codex: [], claude: [lead, run] }, now)
+  const run = { path: '/q/run.jsonl', mtime: now - 300e3, tokIn: 1, tokOut: 1, cwd: '/x/Tool', t0: at(900e3), entry: 'claude-desktop', by: 'lead', up: true, shellAt: (now - 900e3) / 1000 }
+  const rows = fromScan({ codex: [], claude: [lead, run], states: { run: { is: 'busy' } } }, now)
   expect(ordered(rows).map(r => r.guide + r.a.title)).toEqual(['Lead', '└─ Tool'])
   const row = rows.find(a => a.id === '/q/run.jsonl')!
   expect([row.via, row.viaAt, row.how, row.status, row.t1]).toEqual(['shell', now - 900e3, 'shell', 'running', undefined])
   const status = (r: object) => fromScan({ codex: [], claude: [lead, { ...run, ...r }] }, now).find(a => a.id === '/q/run.jsonl')!.status
-  expect(status({ busy: false })).toBe('idle')
+  expect(status({})).toBe('idle')
   // Its process gone, it is over at once, however fresh its journal; a scan that tells of no process waits as before.
-  expect(status({ busy: false, up: false, mtime: now - 1e3 })).toBe('completed')
-  expect(status({ busy: false, up: undefined, mtime: now - 1e3 })).toBe('running')
+  expect(status({ up: false, mtime: now - 1e3 })).toBe('completed')
+  expect(status({ up: undefined, mtime: now - 1e3 })).toBe('running')
   // This session's share holds the chats its shell started, the chats those started and the subagents of them all,
   // not another's.
   const deep = { ...run, path: '/q/deep.jsonl', by: 'run' }, helper = { ...run, path: '/q/run/subagents/agent-h.jsonl', by: null }
@@ -327,6 +328,70 @@ test("a chat another chat's shell started sits under it with a terminal's mark, 
   // Its command ended: the run is over with it, and there is no task left to stop.
   const over = fromShells([row], sh.map(s => ({ ...s, status: 'killed', t1: now - 10e3 })))[0][0]!
   expect([over.status, over.t1, over.taskId]).toEqual(['killed', now - 10e3, undefined])
+  // One that waited for its person to the end is over no less.
+  expect(fromShells([{ ...row, status: 'asks' }], sh.map(s => ({ ...s, status: 'killed', t1: now - 10e3 })))[0][0]!.status).toBe('killed')
+})
+
+test("a chat is doing what its process says, since when it says; its agents work only while it does, and with no word of a process the journal tells", () => {
+  const now = Date.parse('2026-10-16T12:00:00Z'), min = 60e3
+  const row = (path: string, quiet: number, more: object, states = {}) =>
+    fromScan({ codex: [], claude: [{ path, mtime: now - quiet * min, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: '2026-10-14T12:00:00Z', ...more }], states }, now)[0]!
+  const chat = (quiet: number, more = {}, says?: { is: string; at?: number; for?: string }) => {
+    const a = row('/p/s.jsonl', quiet, more, says && { s: says })
+    return [a.status, a.since && (now - a.since) / min, a.t1 && (now - a.t1) / min, a.asks]
+  }
+  // Two days old, at work for 16 minutes, its journal quiet for the last 20 through a long call.
+  expect(chat(20, {}, { is: 'busy', at: now - 16 * min })).toEqual(['running', 16, undefined, undefined])
+  expect(chat(20, {}, { is: 'waiting', at: now - 5 * min, for: 'input needed' })).toEqual(['asks', 5, undefined, 'input needed'])
+  // Idle however fresh its journal, since its turn ended; one opened anew has been quiet for longer than its process.
+  expect(chat(0, {}, { is: 'idle', at: now - 9 * min })).toEqual(['idle', 9, 0, undefined])
+  expect(chat(14, {}, { is: 'idle', at: now - 1 * min })).toEqual(['idle', 14, 14, undefined])
+  // No word from a process: the turn's end, and the journal's silence where it tells of none.
+  expect(chat(0.5, { over: false })).toEqual(['running', undefined, undefined, undefined])
+  expect(chat(0.5, { over: true })).toEqual(['idle', 0.5, 0.5, undefined])
+  expect([chat(0.5)[0], chat(2, { over: false })[0]]).toEqual(['running', 'idle'])
+  // Read only part of the way, its journal does not say yet.
+  expect(chat(0.5, { over: true, more: true })[0]).toBe('running')
+  const agent = (quiet: number, more = {}, is?: string) => row('/p/s/subagents/agent-a.jsonl', quiet, more, is && { s: { is } })
+  expect([agent(0, { over: true }, 'busy').status, agent(0, { over: true, cut: true }, 'busy').status]).toEqual(['completed', 'killed'])
+  expect(['busy', 'waiting', 'idle', undefined].map(is => agent(5, { over: false }, is).status)).toEqual(['running', 'running', 'idle', 'idle'])
+  expect([agent(16, { over: false }, 'busy').status, agent(5, { over: false }, 'busy').since]).toEqual(['idle', undefined])
+  // A Codex thread by its turns: one left open is on through a long call, since it began; one cut short is stopped.
+  const thread = (quiet: number, more = {}) => {
+    const a = fromScan({ claude: [], codex: [{ path: '/c/r.jsonl', mtime: now - quiet * min, tokIn: 1, tokOut: 1, model: 'gpt-6', cwd: '/x/Proj', t0: '2026-10-14T12:00:00Z', turn: '2026-10-16T11:50:00Z', ...more }] }, now)[0]!
+    return [a.status, a.since && (now - a.since) / min]
+  }
+  expect([thread(5, { over: false }), thread(16, { over: false }), thread(0, { over: true }), thread(0, { over: true, cut: true })])
+    .toEqual([['running', 10], ['idle', 16], ['completed', undefined], ['killed', undefined]])
+  expect([thread(0.5)[0], thread(5)[0], thread(5, { over: false, parent: 'T9' })]).toEqual(['running', 'idle', ['running', undefined]])
+})
+
+test('the count of the chats that wait agrees with its number in either language', () => {
+  expect([1, 2, 21].map(STRINGS.en.asksN)).toEqual(['1 needs you', '2 need you', '21 need you'])
+  expect([1, 2, 5, 11, 21].map(STRINGS.ru.asksN)).toEqual(['1 ждёт тебя', '2 ждут тебя', '5 ждут тебя', '11 ждут тебя', '21 ждёт тебя'])
+})
+
+test("this session's own row follows the engine's word, and takes the time of it from its record once a later scan has read it there", () => {
+  const now = Date.parse('2026-10-16T12:00:00Z')
+  const main = { id: 'main', status: 'idle', since: now - 600e3, t1: now - 600e3, title: 'Mine' } as Agent, kid = { id: 'A1', status: 'running' } as Agent
+  const own = (cur: Agent, state?: { status: string; waitingFor?: string }, rec?: { is: string; at?: number }, at = 0) => {
+    const [a, b] = withState([cur, kid], state, rec, at, now)
+    expect(b).toEqual(kid)
+    return [a!.status, a!.asks, a!.since && now - a!.since, a!.t1 && now - a!.t1]
+  }
+  // A new state counts from this look, whatever an older scan read; the same one goes on.
+  expect(own(main, { status: 'busy' }, { is: 'busy', at: now - 900e3 }, now - 30e3)).toEqual(['running', undefined, 0, undefined])
+  expect(own(main, { status: 'waiting', waitingFor: 'permission prompt' })).toEqual(['asks', 'permission prompt', 0, undefined])
+  expect(own(main, { status: 'idle' })).toEqual(['idle', undefined, 600e3, 600e3])
+  // Another question is another wait.
+  expect(own({ ...main, status: 'asks', asks: 'permission prompt', since: now - 60e3, t1: undefined }, { status: 'waiting', waitingFor: 'input needed' })).toEqual(['asks', 'input needed', 0, undefined])
+  // The look was late by seconds: the record knows better, if the scan read it since.
+  const busy = { ...main, status: 'running', since: now - 100e3, t1: undefined }
+  expect(own(busy, { status: 'busy' }, { is: 'busy', at: now - 103e3 }, now - 50e3)).toEqual(['running', undefined, 103e3, undefined])
+  expect(own(busy, { status: 'busy' }, { is: 'busy', at: now - 900e3 }, now - 200e3)).toEqual(['running', undefined, 100e3, undefined])
+  expect(own(busy, { status: 'busy' }, { is: 'idle', at: now - 90e3 }, now - 50e3)).toEqual(['running', undefined, 100e3, undefined])
+  // An older engine has no such word: the turn hooks tell.
+  expect(withState([main, kid], undefined, { is: 'busy', at: now }, now, now)).toEqual([main, kid])
 })
 
 test('a run of agy sits under the chat whose shell started it, its own agent under it, each at work as its process and its last reply tell', () => {
@@ -356,6 +421,9 @@ test('a run of agy sits under the chat whose shell started it, its own agent und
   expect(fromScan({ codex: [], claude: [], agy: [rec('App', { cwd: undefined })] }, now)[0]!.project).toBe('Antigravity')
   // Of the app's nobody knows the process: its journal tells, as a Codex thread's does.
   expect([status({ up: null, over: true }), status({ up: null, over: false, mtime: now }), status({ up: null, over: false })]).toEqual(['completed', 'running', 'idle'])
+  // A conversation at work is so since its last request, an agent of one since its start.
+  const since = (more: object) => fromScan({ codex: [], claude: [], agy: [rec('App', { up: null, over: false, mtime: now, turn: at(120e3), ...more })] }, now)[0]!.since
+  expect([since({}), since({ parent: 'Run' })]).toEqual([now - 120e3, undefined])
   // A run with no reply yet is listed while its process lives; one that never had any is no agent.
   const bare = { model: undefined, tokIn: 0, tokOut: 0 }
   expect([fromScan({ codex: [], claude: [], agy: [rec('New', { ...bare, up: true, busy: true })] }, now).length, fromScan({ codex: [], claude: [], agy: [rec('New', bare)] }, now).length]).toEqual([1, 0])

@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Agent, Shell, Stats, View } from '../types'
-import { AGY_MARK, chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK, WAIT_MARK, WATCH_MARK } from './charts'
+import { AGY_MARK, ASK_MARK, chip, CLAUDE_MARK, CODEX_MARK, folderMark, meter, projectColor, REMOTE_MARK, sparkline, stackBar, TERM_MARK, WAIT_MARK, WATCH_MARK } from './charts'
 import { STRINGS, type Lang, type Strings } from './i18n'
 import { SCAN_PY } from './scan'
 
@@ -14,29 +14,33 @@ type Family = Agent['family']
 // records: what Desktop's records say, which the next scan need not read again; it stays with this chat, out of the store.
 // spawned: each chat another chat's shell started → [that chat, when last seen alive, when the shell that started it
 // began], kept a day by the scans. kept: long journals gone quiet, as read, so they are read on when they grow again.
-type Scan = { codex: Rec[]; claude: Rec[]; agy?: Rec[]; kept?: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
+// states: what each living chat's process says it is doing, by the chat's id.
+type Scan = { states?: Record<string, State>; codex: Rec[]; claude: Rec[]; agy?: Rec[]; kept?: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
+// In the engine's words: busy, idle, or waiting for its person (`for` says for what), and since when.
+type State = { is: string; at?: number | null; for?: string | null }
 // The machine-wide scan both tabs draw from, as it lies in the shared store. `v` tells this shape: a chat still on an
 // older mod writes none, a newer one another number, and each scans for itself rather than read the other's.
 type Shared = { v: number; at: number; mins: number; s: Scan }
-const SCHEMA = 8
+const SCHEMA = 9
 type Rec = {
   // more: the scan's time was up before this journal's end, so its counts are short and the next scan goes on.
   path: string; mtime: number; size?: number; more?: boolean; tokIn: number; tokOut: number; cwd?: string; t0?: string
   model?: string; effort?: string; title?: string
-  originator?: string; started?: number; done?: number
+  originator?: string
+  // Whether its last turn is over, and stopped rather than finished; when that turn began, where the journal tells.
+  over?: boolean; cut?: boolean; turn?: string | null
   // A subagent's record beside its journal; `parentAgentId` when another agent spawned it, not the session.
   // live: a chat claude remote-control holds open, listed however long it has been quiet.
-  // by: the chat whose shell started this one (its process descends from that chat's); busy: its process is at work;
-  // up: its process lives at all; shellAt: when the shell that started it began, in seconds.
+  // by: the chat whose shell started this one (its process descends from that chat's); up: its process lives; busy: a
+  // run of agy's is at work; shellAt: when the shell that started it began, in seconds.
   by?: string | null; busy?: boolean; up?: boolean; shellAt?: number | null
   entry?: string; live?: boolean; meta?: { description?: string; agentType?: string; requestShape?: string; parentAgentId?: string } | null
   // The `codex exec` and `agy` calls a Claude journal made: the scanner's own, carried so a cached journal still pairs its runs.
   launches?: unknown[]
   launch?: { path: string; cmd: string; title?: string; bg: boolean }
   id?: string; parent?: string; kind?: string
-  // Antigravity's: whether its last reply ended the turn, as which agent another conversation started it, and the log
-  // of the living run that has it open.
-  over?: boolean; agent?: string; log?: string | null
+  // Antigravity's: as which agent another conversation started it, and the log of the living run that has it open.
+  agent?: string; log?: string | null
   desktop?: { id: string; kind: 'code' | 'work'; cwd?: string; title?: string; parent?: string } | null
   requests?: number; turns?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number; ctx?: number
   ctxWindow?: number; limitPct?: number; limitWindow?: number; branch?: string; tools?: [string, number][]; series?: number[]
@@ -48,6 +52,7 @@ const others = atom({ plugin: 'agent-radar', key: 'others' } as const, [] as Age
 const viewA = atom({ plugin: 'agent-radar', key: 'view' } as const, { scope: 'proj', showDone: false } as View)
 const tick = atom({ plugin: 'agent-radar', key: 'tick' } as const, 0)
 const shells = atom({ plugin: 'agent-radar', key: 'shells' } as const, [] as Shell[])
+const asks = atom({ plugin: 'agent-radar', key: 'asks' } as const, [] as string[])
 
 const CODEX = /(^|[\s;&|(])codex\s+(exec|e)\b/
 // A headless run of agy, not its other subcommands.
@@ -93,7 +98,7 @@ const GLYPH: Record<Family, string> = { claude: '✳', codex: '◆', agy: '▲' 
 // Launcher icons: our own drawn marks for each family, the same in the rows and the project pills. The apps'
 // icon files blur or turn into a plate at 10-16 px, and drawn marks need no app installed, on any system.
 const MARK: Record<Family, string> = { claude: CLAUDE_MARK, codex: CODEX_MARK, agy: AGY_MARK }
-const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MARK, remote: REMOTE_MARK, term: TERM_MARK, watch: WATCH_MARK, wait: WAIT_MARK }).map(([k, m]) =>
+const ICONS: Record<string, string> = Object.fromEntries(Object.entries({ ...MARK, remote: REMOTE_MARK, term: TERM_MARK, watch: WATCH_MARK, wait: WAIT_MARK, asks: ASK_MARK }).map(([k, m]) =>
   [k, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${m}</svg>`]))
 let home = ''
 // The system this runs on, read at session start; macOS has the Claude Desktop links and Terminal.
@@ -154,8 +159,9 @@ let own = new Map<string, Rec>()
 let kin: Scan = { codex: [], claude: [] }
 // What the last scan read of Desktop's records.
 let records: unknown
-// What its files looked like at the last look: path → size and time.
+// What its files looked like at the last look: path → size and time. And the chats' records, every one of them.
 let seen = new Map<string, string>()
+const said = new Map<string, string>()
 // The status line last sent; '' so the first poll of a load clears what the one before left.
 let lastStatus: string | undefined = ''
 // This load's look in its journal for background Codex runs that ended while no hook was listening, and whether what
@@ -291,8 +297,33 @@ const inRoot = (cwd = '') => {
   const [c, r] = [pathKey(cwd), pathKey(root)]
   return c === r || c.startsWith(r + '/') || c.startsWith(r + '\\')
 }
+// The chat a journal belongs to: its own, for a subagent's the one it works in.
+const sidOf = (path: string) => path.split('/subagents/')[0]!.split('/').pop()!.replace('.jsonl', '')
+const isSub = (path: string) => path.includes('/subagents/')
+// Whether a journal's last turn is on, undefined where it does not say, or not as far as it was read.
+const turnOn = (r: Rec) => (r.more || r.over === undefined ? undefined : !r.over)
+// A turn its journal leaves open is on through a long tool call too, until its row would leave the list; a journal that
+// tells of no turn is at work while it is being written.
+const stillOn = (r: Rec, now: number, told: unknown) => now - r.mtime < (told ? ACTIVE_MIN : 1) * 60e3
 const codexStatus = (r: Rec, now: number) =>
-  (r.started ?? 0) > 0 && (r.done ?? 0) >= (r.started ?? 0) ? 'completed' : now - r.mtime < 60e3 ? 'running' : 'idle'
+  turnOn(r) === false ? (r.cut ? 'killed' : 'completed') : stillOn(r, now, turnOn(r)) ? 'running' : 'idle'
+
+// A chat is doing what its process says. One whose process says nothing (an older Claude Code's, another machine's) is
+// at work while its journal is being written and has not ended its turn; one a shell started is over with its process.
+// A subagent's journal tells when it is over; until then it works if its chat does, and an idle chat has none at work.
+const SAYS: Record<string, string> = { busy: 'running', waiting: 'asks', idle: 'idle' }
+function claudeStatus(r: Rec, now: number, s: Pick<Scan, 'states'>) {
+  const says = SAYS[s.states?.[sidOf(r.path)]?.is ?? '']
+  if (!isSub(r.path)) return says ?? (r.by && r.up === false ? 'completed' : turnOn(r) !== false && stillOn(r, now, false) ? 'running' : 'idle')
+  if (turnOn(r) === false) return r.cut ? 'killed' : 'completed'
+  return says !== 'idle' && stillOn(r, now, says) ? 'running' : 'idle'
+}
+// When a chat's present state began: by its process's word (`at`), else by its journal. A process started anew says it
+// is idle since then, though its chat has been quiet for longer.
+const sinceOf = (st: string, r: Rec, at?: number | null) =>
+  ENDED.has(st) ? undefined : st === 'idle' ? Math.min(at ?? r.mtime, r.mtime) : at ?? (r.turn ? Date.parse(r.turn) : undefined)
+// How long a row has been at it: a chat in its present state, a run or an agent from its start to its end.
+const timeOf = (a: Agent, now: number) => (a.since && !ENDED.has(a.status) ? now - a.since : (a.t1 ?? now) - a.t0)
 
 // A conversation of Antigravity runs while its process is at work and is over with it, having failed if no reply ended
 // its turn. One open in a terminal with its turn over waits for its person. Where no process is known (the app's
@@ -318,7 +349,8 @@ function foreign(s: Scan, rows: Agent[]) {
 // a Python start: the rollouts of today and yesterday active within the window, the Desktop folder, the journals of
 // the sessions this one started (with the log of a run of agy, whose last lines come after its last reply), and the open
 // rollouts wherever they lie (`extra`). A folder of Desktop records takes
-// 6 ms to list, so it is looked at by its own time alone, which any record written moves.
+// 6 ms to list, so it is looked at by its own time alone, which any record written moves. And the records of chats that
+// now say what the last scan did not hear (`restated`).
 async function changed($: $, s: Scan, rows: Agent[], extra: string[], now: number) {
   const open = new Set(extra)
   const cur = new Map<string, string>()
@@ -334,6 +366,22 @@ async function changed($: $, s: Scan, rows: Agent[], extra: string[], now: numbe
   // A rollout new to this look has yet to be read; any other file was read by the scan that named it.
   const out = [...cur].filter(([p, v]) => (seen.has(p) ? seen.get(p) !== v : isRollout(p)) && !skip.has(p)).map(([p]) => p)
   seen = cur
+  return [...out, ...(await restated($, s))]
+}
+
+// The records of the chats this list draws that say something else by now, and of any chat that began or ceased to wait
+// for its person: that is told in every chat, and a minute is long for it. Only a record that changed is read.
+async function restated($: $, s: Scan) {
+  const dir = home + '/.claude/sessions', drawn = new Set(s.claude.map(r => sidOf(r.path))), out: string[] = []
+  for (const e of await $.fs.list(dir).catch(() => [])) {
+    const p = `${dir}/${e.name}`, v = `${e.size}:${e.mtimeMs}`
+    if (said.get(p) === v) continue
+    const d = await $.fs.read(p).then(t => JSON.parse(t as string) as { sessionId: string; status?: string }).catch(() => undefined)
+    if (!d) continue
+    said.set(p, v)
+    const was = s.states?.[d.sessionId]?.is
+    if (d.status !== was && (drawn.has(d.sessionId) || d.status === 'waiting' || was === 'waiting')) out.push(p)
+  }
   return out
 }
 
@@ -381,9 +429,14 @@ async function pollProject($: $) {
   const [kids, started] = fromShells([...chats, ...agyRows([...agy, ...quiet(kin.agy)], chats, now, lastProj!, me)], sh)
   if (sh.some(s => started.has(s.id) && s.kind !== started.get(s.id))) await update($, shells, l => l.map(s => (started.has(s.id) ? { ...s, kind: started.get(s.id) } : s)))
   const s = lastProj
-  const merged = (cur: Agent[]) => withJournal(mergeProject(cur, s, kids, live, past?.done ?? {}, now), [...(rec?.s.claude ?? []), ...(past?.recs ?? [])], me)
+  const state = await engineState($)
+  const merged = (cur: Agent[]) => withState(withJournal(mergeProject(cur, s, kids, live, past?.done ?? {}, now), [...(rec?.s.claude ?? []), ...(past?.recs ?? [])], me), state, rec?.s.states?.[me], rec?.at ?? 0, now)
   const cur = await read($, agents)
   if (!same(merged(cur), cur)) await update($, agents, merged)
+  if (rec) {
+    const wait = rec.s.claude.filter(r => sidOf(r.path) !== me && claudeStatus(r, now, rec.s) === 'asks').map(r => r.path)
+    if (!same(wait, await read($, asks))) await update($, asks, () => wait)
+  }
 
   const usage = await $.session.usage(now - compactAt > 60e3 ? { breakdown: 'summary' } : undefined).catch(() => undefined)
   if (usage) {
@@ -396,9 +449,9 @@ async function pollProject($: $) {
       await update($, agents, l => l.map(a => (a.id === 'main' ? { ...a, stats: { ...a.stats, ctx: usage.context.tokens, ctxWindow: claudeWindow, lastAt: now } } : a)))
   }
   const rows = await read($, agents)
-  const running = rows.filter(a => a.status === 'running' && a.id !== 'main').length
+  const [running, asking] = ['running', 'asks'].map(st => rows.filter(a => a.status === st && a.id !== 'main').length)
   const tok = rows.reduce((s, a) => s + a.tokIn + a.tokOut, 0)
-  const status = running ? t.statusLine(running, fmtK(tok)) : undefined
+  const status = running || asking ? t.statusLine(running!, asking!, fmtK(tok)) : undefined
   // Each call is a message to the host.
   if (status !== lastStatus) $.ui.status((lastStatus = status))
 }
@@ -410,16 +463,15 @@ async function pollProject($: $) {
 export function ownScan(s: Scan, me: string, own: Map<string, Rec>, extra: string[], now: number): Scan {
   // Everything under this session: the chats it started, in Desktop or from its shell, those they started in turn,
   // and the subagents of them all. Its own subagents come through the hooks.
-  const sidOf = (r: Rec) => r.path.split('/subagents/')[0]!.split('/').pop()!.replace('.jsonl', '')
   const upOf = new Map([
-    ...s.claude.filter(r => !r.path.includes('/subagents/')).map(r => [sidOf(r), r.desktop?.parent ?? r.by] as const),
+    ...s.claude.filter(r => !isSub(r.path)).map(r => [sidOf(r.path), r.desktop?.parent ?? r.by] as const),
     ...(s.agy ?? []).map(r => [r.id!, r.parent ?? r.by] as const),
   ])
   const mine = (sid: string, depth = 0): boolean => {
     const up = upOf.get(sid)
     return !!up && (up === me || (depth < 8 && mine(up, depth + 1)))
   }
-  const claude = s.claude.filter(r => mine(sidOf(r)))
+  const claude = s.claude.filter(r => mine(sidOf(r.path)))
   // Its runs of agy, and those nobody here started that are at work in this folder, as such rollouts are listed.
   const agy = s.agy?.filter(r => mine(r.id!) || (inRoot(r.cwd) && !ENDED.has(agyStatus(r, now))))
   const byPath = new Map(s.codex.map(r => [r.path, r]))
@@ -436,7 +488,7 @@ export function ownScan(s: Scan, me: string, own: Map<string, Rec>, extra: strin
   }
   const launchers = new Set(claude.map(r => r.path))
   const codex = [...keep].map(r => (r.launch && !launchers.has(r.launch.path) ? { ...r, launch: undefined } : r))
-  return { codex, claude, agy, title: s.titles?.[me], dirs: s.dirs, watch: s.watch, repos: s.repos }
+  return { codex, claude, agy, states: s.states, title: s.titles?.[me], dirs: s.dirs, watch: s.watch, repos: s.repos }
 }
 
 // This session's list after a poll: the hooks' rows brought up to date from the live agents (`live`: id → status) and
@@ -512,6 +564,23 @@ export function withJournal(cur: Agent[], recs: JournalRec[], me: string): Agent
   })
 }
 
+// This session's own state, in the engine's word; undefined from an engine that has none, an older one.
+const engineState = ($: $) => Promise.resolve().then(() => $.session.info()).then(i => i.state, () => undefined)
+// Its row takes that: at work, a background agent of its own at work included, waiting for its person, or neither. Since
+// when is told by its record (`rec`), once a scan (made at `at`) has read it there; until then it is this look's time.
+export function withState(cur: Agent[], state: { status: string; waitingFor?: string } | undefined, rec: State | undefined, at: number, now: number): Agent[] {
+  const st = SAYS[state?.status ?? '']
+  return !st ? cur : cur.map(a => {
+    if (a.id !== 'main') return a
+    const moved = a.status !== st || a.asks !== state!.waitingFor
+    const since = moved ? now : rec?.at && rec.is === state!.status && at > (a.since ?? 0) ? rec.at : a.since
+    return { ...a, status: st, asks: state!.waitingFor, since, t1: st === 'idle' ? since : undefined }
+  })
+}
+// And between looks, what the turn hooks tell; a state it is in already goes on.
+const turned = ($: $, status: string) => update($, agents, l => l.map(a =>
+  a.id !== 'main' || a.status === status ? a : { ...a, status, asks: undefined, since: Date.now(), t1: status === 'idle' ? Date.now() : undefined }))
+
 const statsOf = (r: Rec): Stats => ({
   // The context is the last reply's, which a journal not read to its end has yet to tell.
   requests: r.requests, turns: r.turns, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, thinkShare: thinkShare(r), ctx: r.more ? undefined : r.ctx,
@@ -560,7 +629,7 @@ function recToCodex(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
   return {
     id: r.path, project: projectIn(s, r.cwd), title: r.title || (r.kind === 'guardian_review' ? t.autoReview : projectOf(r.cwd)), model: r.model ?? '?',
     family: 'codex', effort: r.effort, tokIn: r.tokIn, tokOut: r.tokOut, t0, t1: st === 'running' ? undefined : r.mtime,
-    cwd: r.cwd, sid: r.id, journal: r.path,
+    since: r.parent ? undefined : sinceOf(st, r), cwd: r.cwd, sid: r.id, journal: r.path,
     stats: statsOf(r), status: st, how: r.parent ? (r.kind === 'guardian_review' ? t.codexReview : t.codexSub) : HOW[r.originator ?? ''] ?? r.originator ?? 'codex', rollout: r.path,
   }
 }
@@ -569,14 +638,12 @@ function recToCodex(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
 export const openUrl = (id: string, kind: 'code' | 'work') =>
   `claude://code/${kind === 'code' ? 'continue' : 'needs-input'}?session=${encodeURIComponent(id)}&source=agent-radar`
 
-function claudeRow(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
-  const sub = r.path.includes('/subagents/')
-  // A chat another chat's shell started runs while its process says so, through a long tool call too. It is a
-  // `shell` launch whatever entry its journal names: a launcher run from Claude Desktop passes Desktop's on.
+function claudeRow(r: Rec, now: number, s: Pick<Scan, 'repos' | 'states'>): Agent {
+  const sub = isSub(r.path)
+  // A chat another chat's shell started is a `shell` launch whatever entry its journal names: a launcher run from Claude
+  // Desktop passes Desktop's on.
   const shell = !sub && !!r.by
-  // Its process gone, such a run is over at once, where another row waits for its journal to go quiet.
-  const gone = shell && r.up === false
-  const fresh = !gone && (now - r.mtime < 60e3 || (shell && !!r.busy))
+  const st = claudeStatus(r, now, s), says = sub ? undefined : s.states?.[sidOf(r.path)]
   // A subagent sits under its session, or under the agent that spawned it when nested: that agent's journal lies in
   // the same folder, named by the id its record gives.
   const home = r.path.split('/subagents/')[0]!
@@ -585,8 +652,9 @@ function claudeRow(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
     id: r.path, parentId: sub ? up : undefined, project: projectIn(s, r.cwd),
     title: r.meta?.description ?? r.title ?? projectOf(r.cwd), model: (r.model ?? '?').replace(/^claude-/, ''),
     family: 'claude', effort: r.effort, tokIn: r.tokIn, tokOut: r.tokOut, t0: r.t0 ? Date.parse(r.t0) : r.mtime,
-    t1: fresh ? undefined : r.mtime, status: fresh ? 'running' : gone ? 'completed' : 'idle', stats: statsOf(r),
-    cwd: r.cwd, sid: sub ? undefined : r.path.split('/').pop()!.replace('.jsonl', ''), journal: r.path, live: r.live,
+    t1: st === 'running' || st === 'asks' ? undefined : r.mtime, status: st, stats: statsOf(r),
+    since: sub ? undefined : sinceOf(st, r, says?.at), asks: st === 'asks' ? says?.for ?? undefined : undefined,
+    cwd: r.cwd, sid: sub ? undefined : sidOf(r.path), journal: r.path, live: r.live,
     open: r.desktop && !sub ? { kind: r.desktop.kind, url: openUrl(r.desktop.id, r.desktop.kind) } : undefined,
     how: sub ? (r.meta?.requestShape === 'background' ? 'Agent · ' + t.bg : 'Agent') + (r.meta?.agentType ? ' · ' + r.meta.agentType : '')
       : shell ? 'shell' : HOW[r.entry ?? ''] ?? r.entry ?? '?',
@@ -596,7 +664,7 @@ function claudeRow(r: Rec, now: number, s: Pick<Scan, 'repos'>): Agent {
 
 // The Claude journals as rows: a Desktop session started from another one sits under it, when that one is listed too,
 // and so does a chat the shell of another one, or of a run of agy, started.
-function claudeRows(recs: Rec[], now: number, s: Pick<Scan, 'repos' | 'agy'>): Agent[] {
+function claudeRows(recs: Rec[], now: number, s: Pick<Scan, 'repos' | 'agy' | 'states'>): Agent[] {
   const bySid = new Map([...recs, ...(s.agy ?? [])].map(r => [r.id ?? r.path.split('/').pop()!.replace('.jsonl', ''), r.path]))
   return recs.map(r => {
     const row = claudeRow(r, now, s)
@@ -619,7 +687,7 @@ function agyRows(recs: Rec[], claude: Agent[], now: number, s: Pick<Scan, 'repos
       project: projectIn(s, r.cwd) || 'Antigravity',
       title: l?.title || r.title || projectOf(r.cwd), model: (r.model ?? '').replace(/^claude-/, ''), family: 'agy', effort: r.effort,
       tokIn: r.tokIn, tokOut: r.tokOut, t0: r.t0 ? Date.parse(r.t0) : r.mtime, t1: st === 'running' ? undefined : r.mtime, status: st, stats: statsOf(r),
-      cwd: r.cwd, sid: r.parent ? undefined : r.id, journal: r.path, cmd: l?.cmd,
+      since: r.parent ? undefined : sinceOf(st, r), cwd: r.cwd, sid: r.parent ? undefined : r.id, journal: r.path, cmd: l?.cmd,
       how: r.parent ? 'Agent' + (r.agent && r.agent !== 'self' ? ' · ' + r.agent : '')
         : r.path.includes('/antigravity-cli/') ? 'agy CLI' + (l?.bg ? ' · ' + t.bg : '') : 'Antigravity',
       ...(r.shellAt ? { viaAt: r.shellAt * 1000 } : {}),
@@ -649,7 +717,7 @@ export function fromShells(kids: Agent[], list: Shell[]): [Agent[], Map<string, 
     const over = ENDED.has(s.status)
     return {
       ...a, title: s.title || a.title, cmd: s.cmd, how: (a.family === 'agy' ? 'agy CLI · ' : 'shell · ') + t.bg, taskId: over ? undefined : s.taskId,
-      ...(over && a.status === 'running' ? { status: s.status, t1: s.t1 ?? a.stats?.lastAt } : {}),
+      ...(over && ['running', 'asks'].includes(a.status) ? { status: s.status, t1: s.t1 ?? a.stats?.lastAt } : {}),
     }
   })
   return [rows, started]
@@ -730,7 +798,7 @@ export function ordered(list: Agent[]) {
 
 // Dark-first palette from the concept page; status and family read by color alone.
 const C: Record<string, string> = {
-  claude: '#a98bf0', codex: '#3cc4ae', agy: '#3b78ff', running: '#3fcf7f', waiting: '#e8b23a', idle: '#6c7284', pending: '#e8b23a',
+  claude: '#a98bf0', codex: '#3cc4ae', agy: '#3b78ff', running: '#3fcf7f', asks: '#e8b23a', waiting: '#e8b23a', idle: '#6c7284', pending: '#e8b23a',
   completed: '#6c7284', failed: '#f06a5f', killed: '#f06a5f', muted: '#8a90a0', work: '#e0a46e', fresh: '#5aa9e6', cache: '#5c6378', rail: '#8a90a066',
 }
 const SOFT: Record<string, string> = { claude: '#a98bf026', codex: '#3cc4ae26', agy: '#3b78ff26', sel: '#a98bf01f' }
@@ -873,16 +941,21 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await upsert($, 'main', { status: 'running', t1: undefined })
+    if (e.agentId === undefined) await turned($, 'running')
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    const id = e.agentId ?? 'main'
+    const id = e.agentId
+    // Its turn over, this session may still be at work, its background agents being so: the next poll has the engine's
+    // word on it. An engine with none leaves it idle.
+    if (id === undefined) {
+      if (!(await engineState($))) await turned($, 'idle')
+      return next(e)
+    }
     // A listed agent's status is corrected by the next poll; a workflow agent is never listed, so this is its end.
-    const listed = id === 'main' ? undefined : (await $.agent.list()).find(a => a.id === id)
-    await upsert($, id, id === 'main' ? { status: 'idle' }
-      : listed ? { status: listed.status, t1: ENDED.has(listed.status) ? Date.now() : undefined }
+    const listed = (await $.agent.list()).find(a => a.id === id)
+    await upsert($, id, listed ? { status: listed.status, t1: ENDED.has(listed.status) ? Date.now() : undefined }
       : { status: e.isAborted ? 'killed' : 'completed', t1: Date.now() })
     return next(e)
   })
@@ -991,8 +1064,9 @@ export const register: Register = (on, options) => {
     const allById = new Map(all.map(a => [a.id, a]))
     const isHidden = (a?: Agent): boolean => !!a && (hidden.has(a.id) || isHidden(a.parentId ? allById.get(a.parentId) : undefined))
     const now = Date.now()
-    // Current: running, or not ended and active within the window. A subagent left waiting since yesterday is not.
-    const current = (a: Agent) => a.status === 'running' || a.live || (!ENDED.has(a.status) && now - (a.stats?.lastAt ?? a.t1 ?? a.t0) < ACTIVE_MIN * 60e3)
+    // Current: at work, waiting for its person, or not ended and active within the window. A subagent left waiting since
+    // yesterday is not.
+    const current = (a: Agent) => a.status === 'running' || a.status === 'asks' || a.live || (!ENDED.has(a.status) && now - (a.stats?.lastAt ?? a.t1 ?? a.t0) < ACTIVE_MIN * 60e3)
     // Every ancestor (from `pool`) of a listed row is listed with it, so a child is never drawn as a root of its own:
     // a quiet session whose subagent still runs, a parent past the row budget.
     const withParents = (rows: Agent[], pool: Agent[]) => {
@@ -1031,12 +1105,17 @@ export const register: Register = (on, options) => {
       ? 2.3 + [...label].reduce((w, ch) => w + (ch > '\u2000' ? 1.3 : ch > '\u007f' ? 1 : 0.85), 0)
       : 4 + label.length)
     const setView = (p: Partial<View>) => update($, viewA, v => ({ ...v, ...p }))
+    // How many chats wait for their person, on the whole machine whichever tab shows: under This session the others are
+    // known by their journals alone, and its own row, brought up to date by the engine, stands for itself.
+    const asking = view.scope === 'all' ? list.filter(a => a.status === 'asks').length
+      : (await read($, asks)).filter(id => !hidden.has(id)).length + Number(mine.some(a => a.id === 'main' && a.status === 'asks'))
+    const only = view.scope === 'all' && view.asksOnly ? 'asks' : view.runningOnly ? 'running' : undefined
     const running = list.filter(a => a.status === 'running').length
     const tokIn = list.reduce((s, a) => s + a.tokIn, 0), tokOut = list.reduce((s, a) => s + a.tokOut, 0), tok = tokIn + tokOut
     // The counters double as switches, all on by default: one switched off leaves its agents out of the list.
     // The counts stay those of the whole list.
     const off = new Set(view.off ?? [])
-    const listed = list.filter(a => !off.has(a.family) && (!view.runningOnly || a.status === 'running'))
+    const listed = list.filter(a => !off.has(a.family) && (!only || a.status === only))
     // Claude Desktop draws nothing at all past a couple of thousand elements: past MAX_ROWS the oldest ended rows go.
     const keep = new Set([...listed].sort((x, y) => +ENDED.has(x.status) - +ENDED.has(y.status) || (y.live ? now : y.t1 ?? now) - (x.live ? now : x.t1 ?? now))
       .slice(0, MAX_ROWS).map(a => a.id))
@@ -1048,7 +1127,7 @@ export const register: Register = (on, options) => {
     // TIME is as wide as the longest time shown, up to the room "21h30m" needs, so a list of minutes keeps no empty
     // cells beside THKG; centered there on graphical surfaces, as the columns before it are. The narrowing above counts
     // its widest, so a growing time never moves the list to another step.
-    const timeW = Math.min(W.time, Math.max(2, ...shown.map(a => fmtT((a.t1 ?? now) - a.t0).length)))
+    const timeW = Math.min(W.time, Math.max(2, ...shown.map(a => fmtT(timeOf(a, now)).length)))
     const timeAlign = web ? 'center' : 'flex-end'
     // 'main' stands for this session: in "All" it is the scanned row carrying this session's id.
     const selId = view.sel === 'main' && view.scope === 'all' ? shown.find(a => a.family === 'claude' && a.sid === meSid)?.id : view.sel
@@ -1059,6 +1138,16 @@ export const register: Register = (on, options) => {
     const PINNED = ' pinned'
     const groupOf = (a: Agent) => (pinned.has(rootOf(a).id) ? PINNED : rootOf(a).project.toLowerCase())
     const projects = [...new Map(shown.map(a => [groupOf(a), groupOf(a) === PINNED ? t.pinnedGroup : rootOf(a).project])).entries()].sort(([x], [y]) => x.localeCompare(y))
+
+    // A row's state: a dot in its color, and for a chat that waits for its person a mark of its own, so it is told by
+    // shape as well. Its words follow the title (`askWords`) wherever that keeps its narrowest width beside them, and
+    // on the terminal, which wraps a title it has no room for, the whole of it and its star or chevron.
+    const dot = (status: string) => status !== 'asks' ? <Text color={C[status] ?? C.muted}>●</Text>
+      : Svg ? <Svg source={ICONS.asks!} alt={t.status.asks!} width={15} height={15} /> : <Text bold color={C.asks}>?</Text>
+    const askWords = (a: Agent, room: number) => a.status === 'asks' && room >= Math.max(MIN_TITLE, web ? 0 : a.title.length + 3) + t.status.asks!.length + 3 && (
+      <Box key={'w' + a.id.slice(-48)} flexShrink={0} marginLeft={1}><Text bold color={C.asks} backgroundColor={web ? C.asks + '26' : undefined}>{` ${t.status.asks} `}</Text></Box>
+    )
+    const time = (a: Agent) => <Text mono={web || undefined} bold={a.status === 'asks' || undefined} color={a.status === 'asks' ? C.asks : undefined} dimColor={!!a.t1}>{fmtT(timeOf(a, now))}</Text>
 
     // A 3 px bar stretched across its cell, so the number above sits close and the row stays one line plus a hair.
     const thinBar = (share: number, color: string, alt = Math.round(share * 100) + '%') =>
@@ -1139,24 +1228,24 @@ export const register: Register = (on, options) => {
       <Text bold mono={web || undefined} color={EFF_COLOR[effIndex(effort)] ?? C.muted}>{effCode(effort)}</Text>
     )
     // A project's agents as one low pill per family next to its name (left out when the family has none there):
-    // a square per agent, running in the family's color, the rest gray. When the squares would not fit on the
-    // header line, each pill holds two bold numbers instead: running in color, then the others in gray.
+    // a square per agent, running in the family's color, those that wait for their person in amber, the rest gray. When
+    // the squares would not fit on the header line, each pill holds bold numbers instead, in the same order and colors.
     const groupCubes = (list: Agent[], name: string) => {
       const fams = FAMILIES.filter(f => list.some(a => a.family === f))
       // Name, its gap, and per pill its squares plus about five cells of icon, padding and gap; the pane's padding.
       const counts = name.length + 1 + list.length + fams.length * 5 + 4 > cols
       return fams.map(f => {
         const mine = list.filter(a => a.family === f)
-        const live = mine.filter(a => a.status === 'running').length, rest = mine.length - live
-        const color = BAR_COLOR[f]
+        const [live, ask] = ['running', 'asks'].map(st => mine.filter(a => a.status === st).length) as [number, number]
+        const rest = mine.length - live - ask, color = BAR_COLOR[f]
         // Graphical surfaces: a rounded gray pill drawn as an image; the terminal: plain colored text.
         if (Svg) {
-          const c = chip([{ n: live, color }, { n: rest, color: C.muted! }], counts, MARK[f])
+          const c = chip([{ n: live, color }, { n: ask, color: C.asks! }, { n: rest, color: C.muted! }], counts, MARK[f])
           return <Svg key={'q-' + f} source={c.source} alt={`${f} ${live}/${mine.length}`} width={c.w} height={c.h} />
         }
         return counts
-          ? <Text key={'q-' + f} bold><Text color={color}>{String(live)}</Text>{rest ? <Text color={C.muted}>{' ' + rest}</Text> : ''}</Text>
-          : <Text key={'q-' + f}><Text color={color}>{'■'.repeat(live)}</Text><Text color={C.muted}>{'■'.repeat(rest)}</Text></Text>
+          ? <Text key={'q-' + f} bold><Text color={color}>{String(live)}</Text>{ask ? <Text color={C.asks}>{' ' + ask}</Text> : ''}{rest ? <Text color={C.muted}>{' ' + rest}</Text> : ''}</Text>
+          : <Text key={'q-' + f}><Text color={color}>{'■'.repeat(live)}</Text><Text color={C.asks}>{'■'.repeat(ask)}</Text><Text color={C.muted}>{'■'.repeat(rest)}</Text></Text>
       })
     }
     // The project header's mark: a drawn folder on graphical surfaces, a colored square in the terminal.
@@ -1185,12 +1274,14 @@ export const register: Register = (on, options) => {
         </Button>
       )
     }
+    // What a one-line row has left for its title: the pane less the padding, the fixed cells and the gaps between them.
+    const titleRoom = cols - (2 + 2 + modelW + effW + (web ? barW : numW + 1 + barW) + W.ctx + W.thk + (showTime ? W.time + 1 : 0) + (showHow ? W.how + 1 : 0) + 6)
     const row = (a: Agent, guide: string, fold?: ReturnType<typeof foldBtn>) => {
       const k = a.id.slice(-48)
       const isSel = a.id === selId
       return (
         <Box key={'r' + k} flexDirection="row" gap={1} paddingX={1} width="100%" alignItems="center" backgroundColor={isSel && web ? SOFT.sel : undefined} {...(isSel && web ? ROUND_SEL : {})}>
-          <Box width={2} flexShrink={0}><Text color={C[a.status] ?? C.muted}>●</Text></Box>
+          <Box width={2} flexShrink={0}>{dot(a.status)}</Box>
           <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden" flexDirection="row" alignItems="center">
             {guide && <Text mono={web || undefined} color={C.muted}>{guide}</Text>}
             {fold}
@@ -1204,6 +1295,7 @@ export const register: Register = (on, options) => {
                 </Button>
               </Box>
             </Box>
+            {askWords(a, titleRoom - guide.length - (a.open ? 2 : 0) - (a.via && !showHow ? 3 : 0))}
             {a.open && <Box flexShrink={0}>{openBtn(a)}</Box>}
             {a.via && !showHow && <Box flexShrink={0} marginLeft={1}>{viaMark(a)}</Box>}
           </Box>
@@ -1218,7 +1310,7 @@ export const register: Register = (on, options) => {
           {tokCell(a)}
           {ctxCell(a)}
           {thinkCell(a)}
-          {showTime && <Box key={'t' + k} width={timeW} flexShrink={0} overflow="hidden" justifyContent={timeAlign}><Text mono={web || undefined} dimColor={!!a.t1}>{fmtT((a.t1 ?? now) - a.t0)}</Text></Box>}
+          {showTime && <Box key={'t' + k} width={timeW} flexShrink={0} overflow="hidden" justifyContent={timeAlign}>{time(a)}</Box>}
           {showHow && <Box width={W.how} flexShrink={0} overflow="hidden">{howCell(a)}</Box>}
         </Box>
       )
@@ -1271,7 +1363,7 @@ export const register: Register = (on, options) => {
         <Box key={'c' + k} flexDirection="column" paddingX={1} width="100%" backgroundColor={isSel && web ? SOFT.sel : undefined} {...(isSel && web ? ROUND_SEL : {})}>
           <Box flexDirection="row" gap={1} width="100%">
             {pad > 0 && <Box width={pad} flexShrink={0}><Text color={C.muted}>{guide}</Text></Box>}
-            <Box width={2} flexShrink={0}><Text color={C[a.status] ?? C.muted}>●</Text></Box>
+            <Box width={2} flexShrink={0}>{dot(a.status)}</Box>
             <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden" flexDirection="row" alignItems="center">
               {fold}
               {/* This chat's own session: a light blue tint on a Box around the title, since a desktop button
@@ -1281,6 +1373,8 @@ export const register: Register = (on, options) => {
                   <Text bold={isSel} wrap="truncate-end">{pinned.has(a.id) && <Text color={C.waiting}>★ </Text>}{a.title}</Text>
                 </Button>
               </Box>
+              {/* The first line is the padding, the dot, the title, the marks after it and the time, a gap between each. */}
+              {askWords(a, room - 2 - 2 - timeW - 2 - (a.open ? 3 : 0) - (icon || a.via ? 3 : 0))}
             </Box>
             {/* Outside the shrinking title, so a squeezed card truncates the title instead of piling these up. */}
             {(a.open || icon || a.via) && (
@@ -1289,7 +1383,7 @@ export const register: Register = (on, options) => {
                 {icon ? <Svg source={icon} alt={a.how} width={16} height={16} /> : viaMark(a)}
               </Box>
             )}
-            <Box width={timeW} flexShrink={0} justifyContent="flex-end"><Text mono={web || undefined} dimColor={!!a.t1}>{fmtT((a.t1 ?? now) - a.t0)}</Text></Box>
+            <Box width={timeW} flexShrink={0} justifyContent="flex-end">{time(a)}</Box>
           </Box>
           {/* Second line: the same fixed cells on every card, so models, effort and tokens line up down the list. */}
           <Box flexDirection="row" gap={1} width="100%">
@@ -1486,7 +1580,7 @@ export const register: Register = (on, options) => {
       return (
         <Box key="detail" flexDirection="column" gap={1} borderStyle="round" borderColor={fam} paddingX={2} paddingY={1} marginY={1}>
           <Box flexDirection="row" gap={1} alignItems="center">
-            <Text color={C[sel.status] ?? C.muted}>●</Text>
+            {dot(sel.status)}
             <Text bold>{sel.title}</Text>
             {openBtn(sel)}
             <Box flexGrow={1} />
@@ -1501,7 +1595,10 @@ export const register: Register = (on, options) => {
               <Text dimColor>{t.f.effort}</Text>
               <Text>{effText(sel.effort)}<Text color={n ? EFF_COLOR[n - 1] : undefined}>{' ' + (sel.effort ?? '')}</Text></Text>
             </Box>
-            {field(t.f.running, fmtT((sel.t1 ?? now) - sel.t0))}
+            {sel.asks && field(t.f.asks, t.asksWhat[sel.asks] ?? sel.asks)}
+            {/* A chat's time in its present state, and then how long ago it began, which the row does not tell. */}
+            {field((sel.since && t.forHow[sel.status]) || t.f.running, fmtT(timeOf(sel, now)))}
+            {!!sel.since && field(t.f.begun, ago(sel.t0))}
             {field(t.f.activity, ago(st.lastAt))}
             {st.requests !== undefined && field(t.f.requests, String(st.requests) + (st.turns ? ` · ${st.turns} ${t.f.turns}` : ''))}
             <Box flexDirection="column" width={fw} paddingRight={1}>
@@ -1594,7 +1691,8 @@ export const register: Register = (on, options) => {
       }
       const flat = web ? [] : ordered(items)
       return kids().flatMap(r => {
-        const shut = collapsed.has(r.id)
+        // Asked for the chats that wait, the list opens the roots that hide one.
+        const shut = collapsed.has(r.id) && only !== 'asks'
         const fold = foldBtn(r, count(r))
         return [
           ...(web
@@ -1632,12 +1730,17 @@ export const register: Register = (on, options) => {
     // paddings, the dot and its label, each family's name and its count in a Button (`btnW`), the gaps between.
     // A pane too narrow for them shortens its labels step by step rather than wrap a line: the running count loses
     // its word, the dot beside it saying the same, then each family's name gives way to its two-cell mark, and last the
-    // checkboxes go: a family switched off still has its Button dimmed.
+    // checkboxes go: a family switched off still has its Button dimmed. Where even so a count of those that wait has no
+    // room, the running ones give theirs.
     const counter = (lv: number, f: Family, n: number) => 1 + (lv < 2 ? NAMES[f].length : 2) + 1 + btnW((lv < 3 ? '☑ ' : '') + n)
     const runLabel = (lv: number) => (lv ? String(running) : t.runningN(running))
-    const countersAt = (lv: number) => 6 + 2 + runLabel(lv).length + tally.reduce((w, [f, n]) => w + counter(lv, f, n), 0)
+    // The chats that wait for their person, counted beside the running ones while there are any, or while the list shows
+    // them alone: it can be switched back then. A press shows them, among all sessions.
+    const showAsks = asking > 0 || only === 'asks'
+    const askLabel = (lv: number) => (lv ? String(asking) : t.asksN(asking))
+    const countersAt = (lv: number) => 6 + (lv > 3 ? -1 : 2 + runLabel(lv).length) + (showAsks ? (web ? 4 : 3) + askLabel(lv).length : 0) + tally.reduce((w, [f, n]) => w + counter(lv, f, n), 0)
     const countersW = countersAt(0)
-    const brief = [0, 1, 2].find(lv => countersAt(lv) <= cols) ?? 3
+    const brief = [0, 1, 2, 3].find(lv => countersAt(lv) <= cols) ?? (showAsks && only !== 'running' ? 4 : 3)
     // The switches above them the same way: short words first (a hidden count without its word), then the rule goes
     // and the scope's radio marks with it, the chosen one staying primary.
     const head = (lv: number) => {
@@ -1663,10 +1766,10 @@ export const register: Register = (on, options) => {
             {/* The scope is a choice of one, drawn as radio buttons a space apart with the chosen one primary; finished
                 agents are a switch, drawn as a checkbox like the families' counters, set apart by a rule. */}
             <Box key="scope" flexDirection="row" gap={1}>
-              <Button key="s-proj" variant={view.scope === 'proj' ? 'primary' : undefined} onPress={() => void setView({ scope: 'proj' })}>
+              <Button key="s-proj" variant={view.scope === 'proj' ? 'primary' : undefined} onPress={() => void setView({ scope: 'proj', asksOnly: false })}>
                 {hd.proj}
               </Button>
-              <Button key="s-all" variant={view.scope === 'all' ? 'primary' : undefined} onPress={() => void setView({ scope: 'all' }).then(() => pollAll($))}>
+              <Button key="s-all" variant={view.scope === 'all' ? 'primary' : undefined} onPress={() => void setView({ scope: 'all', asksOnly: false }).then(() => pollAll($))}>
                 {hd.all}
               </Button>
             </Box>
@@ -1679,14 +1782,24 @@ export const register: Register = (on, options) => {
             )}
           </Box>
           <Box flexDirection="row" gap={1} flexWrap="wrap" paddingX={1}>
-            <Box key="c-running" flexDirection="row" alignItems="center">
-              <Text color={C.running}>●</Text>
-              {/* The tint hugs the Button itself, so it never reaches past what a press lands on. No round border here:
-                a desktop draws a border a whole cell wide, which would make this one control taller than its row. */}
-            <Box marginLeft={1} backgroundColor={view.runningOnly ? C.running + '40' : undefined}>
-                <Button key="cb-running" plain onPress={() => void setView({ runningOnly: !view.runningOnly })}>{runLabel(brief)}</Button>
+            {brief < 4 && (
+              <Box key="c-running" flexDirection="row" alignItems="center">
+                <Text color={C.running}>●</Text>
+                {/* The tint hugs the Button itself, so it never reaches past what a press lands on. No round border here:
+                    a desktop draws a border a whole cell wide, which would make this one control taller than its row. */}
+                <Box marginLeft={1} backgroundColor={only === 'running' ? C.running + '40' : undefined}>
+                  <Button key="cb-running" plain onPress={() => void setView({ runningOnly: !view.runningOnly, asksOnly: false })}>{runLabel(brief)}</Button>
+                </Box>
               </Box>
-            </Box>
+            )}
+            {showAsks && (
+              <Box key="c-asks" flexDirection="row" alignItems="center">
+                {dot('asks')}
+                <Box marginLeft={1} backgroundColor={only === 'asks' ? C.asks + '40' : undefined}>
+                  <Button key="cb-asks" plain onPress={() => void setView({ scope: 'all', asksOnly: only !== 'asks', runningOnly: false }).then(() => pollAll($))}>{askLabel(brief)}</Button>
+                </Box>
+              </Box>
+            )}
             {tally.map(([f, n]) => family(f, n))}
             {/* Token sums by width: in, out and total on a wide pane, the total alone as it narrows, and nothing once
                 even that would not fit beside the counters, rather than a line of its own. */}
@@ -1699,7 +1812,7 @@ export const register: Register = (on, options) => {
           </Box>
         </Box>
         <Box flexDirection="column">
-          {shown.length === 0 && <Box paddingX={1}><Text dimColor>{view.scope === 'all' ? t.scanning : t.none}</Text></Box>}
+          {shown.length === 0 && <Box paddingX={1}><Text dimColor>{only === 'asks' ? t.noAsks : view.scope === 'all' ? t.scanning : t.none}</Text></Box>}
           {left > 0 && <Box paddingX={1}><Text dimColor>{t.moreRows(left)}</Text></Box>}
           {view.scope === 'proj'
             ? [...rows(shown), ...shellRows()]

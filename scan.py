@@ -93,10 +93,13 @@ def load(l):
     except ValueError:
         return {}
 
+# Every family's row says whether its last turn is over ('over') and, where the journal tells, whether it was stopped
+# rather than finished ('cut') and when the last turn began ('turn').
+
 def codex(p, mt, r):
     r.update(path=p, mtime=mt * 1000)
     if 'go' not in r:
-        r.update(tokIn=0, tokOut=0, started=0, done=0, requests=0, go={'tools': {}, 'pts': {}})
+        r.update(tokIn=0, tokOut=0, requests=0, go={'tools': {}, 'pts': {}})
     tools, pts = r['go']['tools'], r['go']['pts']
     for l in lines(p, r):
         head = l[:160].decode('ascii', 'replace')
@@ -132,9 +135,9 @@ def codex(p, mt, r):
             n = load(l).get('payload', {}).get('name') or '?'
             tools[n] = tools.get(n, 0) + 1
         elif '"task_started"' in head:
-            r['started'] += 1
-        elif '"task_complete"' in head:
-            r['done'] += 1
+            r['over'], r['cut'], r['turn'] = False, False, load(l).get('timestamp')
+        elif '"task_complete"' in head or '"turn_aborted"' in head:
+            r['over'], r['cut'] = True, '"turn_aborted"' in head
         elif '"user_message"' in head and 'title' not in r:
             r['title'] = str(load(l).get('payload', {}).get('message', ''))[:140]
     r['tools'] = sorted(tools.items(), key=lambda x: -x[1])[:6]
@@ -174,13 +177,16 @@ def claude(p, mt, r):
         # A user line says so near its start, and one with a tool's result may be megabytes long: no looking through it
         # for a reply. One quoting an assistant line (a journal read back into the chat) is a turn all the same.
         if b'"type":"user"' in l[:400]:
-            r['turns'] += b'"tool_result"' not in l and b'"isMeta":true' not in l
+            told(r, l)
         elif b'"type":"assistant"' in l:
             d = load(l)
             if d.get('type') != 'assistant':
-                r['turns'] += d.get('type') == 'user' and not d.get('isMeta') and b'"tool_result"' not in l
+                if d.get('type') == 'user':
+                    told(r, l)
                 continue
             m = d.get('message') or {}
+            # A reply that calls no tool ends the turn; older journals leave the reason out of a reply's first lines.
+            r['over'], r['cut'] = m.get('stop_reason') not in (None, 'tool_use', 'pause_turn'), False
             if m.get('usage'):
                 count(r, m.get('id') or d.get('requestId'), m['usage'], iso(d.get('timestamp')) or 0)
             r['branch'] = d.get('gitBranch') or r.get('branch')
@@ -191,12 +197,14 @@ def claude(p, mt, r):
                 if not (isinstance(b, dict) and b.get('type') == 'tool_use'):
                     continue
                 tools[b.get('name')] = tools.get(b.get('name'), 0) + 1
+                # The tool a subagent hands its report back with, its last call.
+                r['over'] = r['over'] or b.get('name') == 'SubagentHandback'
                 cmd = str((b.get('input') or {}).get('command', '')) if isinstance(b.get('input'), dict) else ''
                 kind = 'codex' if 'codex' in cmd and ' exec' in cmd else 'agy' if AGY.search(cmd) else None
                 if kind:
                     r['launches'].append({'kind': kind, 'ts': d.get('timestamp'), 'path': p, 'cmd': cmd[:600], 'title': b['input'].get('description'), 'bg': bool(b['input'].get('run_in_background'))})
-        elif b'"type":"user"' in l and b'"isMeta":true' not in l and b'"tool_result"' not in l:
-            r['turns'] += 1
+        elif b'"type":"user"' in l:
+            told(r, l)
         elif b'"custom-title"' in l[:40] or b'"ai-title"' in l[:40]:
             d = load(l)
             r['title'] = d.get('customTitle') or d.get('aiTitle') or r.get('title')
@@ -212,6 +220,13 @@ def claude(p, mt, r):
     if 'title' not in r and os.path.exists(p[:-6] + '/custom-title.json'):
         r['title'] = (side(p[:-6] + '/custom-title.json') or {}).get('customTitle')
     return r
+
+def told(r, l):
+    # A user line that brings no tool's result is a word to the agent, and a turn is on from there, unless it tells that
+    # its person cut one short.
+    if b'"tool_result"' not in l:
+        r['turns'] += b'"isMeta":true' not in l
+        r['over'] = r['cut'] = b':"[Request interrupted by user' in l[:1000]
 
 def count(r, reply, u, t):
     # A reply comes in several lines, one after another, each with its counts so far: the next one of the same reply
@@ -250,7 +265,8 @@ def agy(p, mt, r):
     for l in lines(p, r):
         d = load(l)
         r.setdefault('t0', d.get('created_at'))
-        r['turns'] += d.get('type') == 'USER_INPUT'
+        if d.get('type') == 'USER_INPUT':
+            r['turns'], r['turn'] = r['turns'] + 1, d.get('created_at')
         if 'title' not in r and d.get('content'):
             # The request without its wrapping; an agent that another started has that one's message in its place.
             m = re.search(r'<USER_REQUEST>\s*(.+)|\bcontent=(.+)', str(d['content']))
@@ -380,6 +396,10 @@ def side(p):
     except OSError:
         return None
 
+def records():
+    # What the chats' processes keep of themselves, a file each while it lives.
+    return [side(p) or {} for p in files(H + '/.claude/sessions/*.json')]
+
 def meta(p):
     # A subagent's record beside its journal: description, agent type, request shape, its parent agent when nested.
     return side(p[:-6] + '.meta.json')
@@ -501,15 +521,15 @@ def secs(s):
         return None
 
 def launched(recs):
-    # The chats another chat's shell started (a launcher script, a claude -p in a Bash call): such a chat's process
-    # descends from the other's, through the shell and whatever ran in it. Desktop's own chats (hostSessionId) never
-    # do, so with none of the rest alive the process table is not asked. Returns the live ones' chat → [the chat above
-    # it, when the process right under that chat began: the shell of the Bash call, which is how the mod tells which
-    # command started it], those whose record says they are at work (a headless run's journal goes quiet through a
-    # long tool call), and all that are alive.
-    kids = [d for d in recs if d.get('sessionId') and not d.get('hostSessionId') and alive(d.get('pid'), d.get('procStart'))]
-    if not kids:
-        return {}, set(), set()
+    # The records whose processes live, and the chats another chat's shell started (a launcher script, a claude -p in a
+    # Bash call): such a chat's process descends from the other's, through the shell and whatever ran in it. Those come
+    # as chat → [the chat above it, when the process right under that chat began: the shell of the Bash call, which is
+    # how the mod tells which command started it]. Desktop's own chats (hostSessionId) never do, so the process table is
+    # asked only for the rest, and for a record the last scan did not have, whose process may be another by now.
+    live = [d for d in recs if d.get('sessionId') and alive(d.get('pid'), d.get('procStart'))]
+    known = {(i, v.get('pid')) for i, v in (last.get('states') or {}).items()}
+    if all(d.get('hostSessionId') and (d['sessionId'], d['pid']) in known for d in live):
+        return {}, live
     try:
         up, began = ptable()
     except Exception:
@@ -517,7 +537,7 @@ def launched(recs):
     if not up:
         # The table did not come (a busy machine, a ps that failed): no start can be checked, and none of them is over
         # for that.
-        return {}, set(), {d['sessionId'] for d in kids}
+        return {}, live
     def same(d):
         # A record outlives a chat that was killed, and its process id goes to another process in time: the record
         # names when its own began, in ps's words, or on Windows as it counts it. One that names none, or otherwise, is
@@ -533,10 +553,10 @@ def launched(recs):
         # would not be asked has no start, and tells nothing.
         a, b = began.get(p), began.get(q)
         return WIN and bool(a and b) and int(a) > int(b)
-    kids = [d for d in kids if same(d)]
-    chat = {d['pid']: d['sessionId'] for d in recs if d.get('sessionId') and isinstance(d.get('pid'), int) and same(d)}
+    live = [d for d in live if same(d)]
+    chat = {d['pid']: d['sessionId'] for d in live}
     links = {}
-    for d in kids:
+    for d in (d for d in live if not d.get('hostSessionId')):
         p, under = up.get(d['pid']), d['pid']
         for _ in range(16):
             if newer(p, under):
@@ -546,7 +566,7 @@ def launched(recs):
             p, under = up.get(p), p
         if p in chat and p != d['pid']:
             links[d['sessionId']] = [chat[p], secs(began.get(under, ''))]
-    return links, {d['sessionId'] for d in kids if d['sessionId'] in links and d.get('status') == 'busy'}, {d['sessionId'] for d in kids}
+    return links, live
 
 # Background tasks this journal was told have ended, by the tool call that started them, and the background shell
 # commands it ran (newest last), so a load picks up what ran before it.
@@ -566,7 +586,7 @@ if mode == 'ended':
     # When this session's process began: a background command belongs to the process that started it, so one from
     # before then is over, told or not (a resumed chat, a restarted app). quit is the journal's last word before it.
     began, quit = 0, None
-    for d in (side(q) or {} for q in files(H + '/.claude/sessions/*.json')):
+    for d in records():
         if extra and d.get('sessionId') == os.path.basename(extra[0])[:-6] and alive(d.get('pid'), d.get('procStart')) and isinstance(d.get('startedAt'), (int, float)):
             began = max(began, d['startedAt'] / 1000)
     for p in journals:
@@ -695,12 +715,12 @@ for r in out['codex']:
         r['title'] = name
 if mode == 'all':
     desk = desktop()
-    procs = [side(p) or {} for p in files(H + '/.claude/sessions/*.json')]
+    procs = records()
     held = remote(procs)
     runs = agyruns()
-    links, busy, awake = launched(procs + list(runs.values()))
+    links, live = launched(procs + list(runs.values()))
     # Every chat whose process lives, Desktop's too: a started chat with none has ended, whatever its journal's age.
-    living = {d['sessionId'] for d in procs if d.get('sessionId') and alive(d.get('pid'), d.get('procStart'))}
+    living = {d['sessionId'] for d in live}
     # Who started whom, kept a day past the child's end: its process is gone then, and a finished run stays under the
     # chat that started it. The previous scan carries it in: chat → [the chat above it, when last seen alive, when the
     # shell that started it began].
@@ -716,7 +736,7 @@ if mode == 'all':
     # Antigravity's conversations: the recent ones, those a living run has open however long their journals have been
     # quiet, and the quiet ones above them.
     ag = recent(agyfiles())
-    ag.update(stats(q for i in set(runs) & awake for q in agyfiles(i)))
+    ag.update(stats(q for i in set(runs) & living for q in agyfiles(i)))
     book, add = agybook() if ag else {}, set(ag)
     while add:
         add = stats(q for i in {(book.get(p.split('/')[-4]) or {}).get('parent') for p in add} - {None} for q in agyfiles(i))
@@ -732,15 +752,16 @@ if mode == 'all':
             r['model'], r['effort'] = leveled(run['model'])
         # A headless run is at work as long as its process lives: its turn waits for the agents and commands it started.
         # Of a conversation no log names (the app's, one of an older log) nobody can say whether its process lives.
-        r['up'] = i in awake if run else None
+        r['up'] = i in living if run else None
         r['busy'] = bool(r['up'] and (not r.get('over') or run['print'] and i == r['id']))
         r['log'] = run['log'] if r['up'] else None
         r['by'], r['shellAt'] = (spawned.get(r['id']) or [None])[0], ((spawned.get(r['id']) or []) + [None] * 3)[2]
         out['agy'].append(r)
     cl = recent(files(H + '/.claude/projects/*/*.jsonl') + files(H + '/.claude/projects/*/*/subagents/agent-*.jsonl'))
-    # A started chat whose process lives is listed however long its journal has been quiet, as a held one is, and so is
-    # the chat that started a listed run of agy.
-    cl.update(stats(q for sid in (set(held) | set(links) | {r['by'] for r in out['agy']}) - set(runs) - {None} for q in files(H + '/.claude/projects/*/' + sid + '.jsonl')))
+    # A started chat whose process lives is listed however long its journal has been quiet, as a held one is, one at work
+    # or waiting for its person, and the chat that started a listed run of agy.
+    want = set(held) | set(links) | {d['sessionId'] for d in live if d.get('status') not in (None, 'idle')} | {r['by'] for r in out['agy']}
+    cl.update(stats(q for sid in want - set(runs) - {None} - {os.path.basename(p)[:-6] for p in cl} for q in files(H + '/.claude/projects/*/' + sid + '.jsonl')))
     add = parents(cl, desk, spawned)
     while add:
         add = stats(add)
@@ -758,10 +779,16 @@ if mode == 'all':
         r['live'] = sid in held
         if r['live']:
             r['entry'] = 'remote-control'
-        # Set on every row, cached ones too: the chat whose shell started it, whether its process is at work, whether it
-    # lives at all, and when the shell that started it began.
-        r['by'], r['busy'], r['up'], r['shellAt'] = (spawned.get(sid) or [None])[0], sid in busy, sid in living, ((spawned.get(sid) or []) + [None] * 3)[2]
+        # Set on every row, cached ones too: the chat whose shell started it, whether its process lives, and when the
+        # shell that started it began.
+        r['by'], r['up'], r['shellAt'] = (spawned.get(sid) or [None])[0], sid in living, ((spawned.get(sid) or []) + [None] * 3)[2]
         out['claude'].append(r)
+    # What each living chat says it is doing in its record: busy, idle, or waiting for its person and for what, and since
+    # when. Of two processes in one chat the last to say so. Read anew after the journals, which may take seconds: this
+    # is to be the latest word.
+    real = {(d['sessionId'], d['pid']) for d in live}
+    out['states'] = {d['sessionId']: {'is': d['status'], 'at': d.get('statusUpdatedAt'), 'for': d.get('waitingFor'), 'pid': d['pid']}
+                     for d in sorted(records(), key=lambda d: d.get('statusUpdatedAt') or 0) if d.get('status') and (d.get('sessionId'), d.get('pid')) in real}
 elif me:
     desk = desktop()
     # The title Claude Desktop gives this session, so its row reads as it does among all sessions.

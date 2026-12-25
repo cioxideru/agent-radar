@@ -103,7 +103,7 @@ test("with a third family the counters' line gives up its checkboxes too before 
   const now = Date.now()
   mock.clock(on, { now })
   const rec = (path: string, more = {}) => ({ path, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', model: 'm', t0: new Date(now - 60e3).toISOString(), ...more })
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { claude: [rec('/p/s9.jsonl')], codex: [rec('/c/r.jsonl', { id: 'C1' })],
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { claude: [rec('/p/s9.jsonl')], codex: [rec('/c/r.jsonl', { id: 'C1' })],
     agy: [rec('/h/.gemini/antigravity-cli/brain/R1/.system_generated/logs/transcript.jsonl', { id: 'R1', up: true, busy: true })] } } })
   // On the terminal the three take 55 cells whole, 50 without "Work", 42 by their marks and 36 without the checkboxes.
   for (const [bodyColumns, work, name, count] of [[55, '3 Work', true, '☑ 1'], [54, '3', true, '☑ 1'], [49, '3', false, '☑ 1'], [41, '3', false, '1']] as const) {
@@ -203,7 +203,7 @@ test('the THKG column and the details show the share of the output spent thinkin
   const now = Date.now()
   mock.clock(on, { now })
   const row = (path: string, title: string, reasoning?: number) => ({ path, mtime: now, tokIn: 10, tokOut: 2000, reasoning, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title })
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
   const press = async (ui: { find: (q: never) => Promise<unknown>; press: (q: { key: string }) => Promise<unknown> }, title: RegExp) =>
     ui.press({ key: ((await ui.find({ type: 'Button', text: title } as never)) as { key: string }).key })
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -227,8 +227,8 @@ test('TIME is as wide as its longest time, centered on the desktop as the column
   const now = Date.now()
   mock.clock(on, { now })
   const row = (path: string, title: string, ago: number, quiet = 0) => ({ path, mtime: now - quiet, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - ago).toISOString(), title })
-  // One running for 37 minutes, one quiet for five after 3h15m.
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', (3 * 60 + 15) * 60e3, 5 * 60e3)] } } })
+  // One running for 37 minutes, one that has waited for its person for 3h10m.
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', 48 * 3600e3, 190 * 60e3)], states: { b: { is: 'waiting', at: now - 190 * 60e3 } } } } })
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
     await ui.press({ key: 's-all' })
@@ -355,7 +355,7 @@ test('the All scope reuses a fresh scan another chat left in the store', async (
   on('process.run', () => { runs++; return { value: { exitCode: 1, stdout: '', stderr: '' } } as never })
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/s9.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Shared scan row' },
   ] } } })
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
@@ -372,7 +372,7 @@ test("this chat's own session title stands out on a tint", async ($, on) => {
     next({ ...e, value: [main, ...e.value.filter(a => (a as { id: string }).id !== 'main')] })) as never)
   // A fresh All scan holding this session's journal and another chat's.
   mock.clock(on, { now: Date.now() })
-  mock.store(on, { allScan: { v: 8, at: Date.now(), mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 9, at: Date.now(), mins: 15, s: { codex: [], claude: [
     { path: '/p/S1.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Own journal row' },
     { path: '/p/S2.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Other chat row' },
   ] } } })
@@ -498,7 +498,7 @@ test('a chat Remote Control holds open stays listed under its own mark, past the
   const now = Date.now()
   const quiet = { tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 864e5).toISOString(), mtime: now - 3600e3 }
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], claude: [
     { ...quiet, path: '/p/R.jsonl', title: 'Held chat', entry: 'remote-control', live: true },
     { ...quiet, path: '/p/E.jsonl', title: 'Ended chat', entry: 'remote-control' },
     ...Array.from({ length: 50 }, (_, i) => ({ path: `/p/n${i}.jsonl`, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Newer ' + i })),
@@ -521,7 +521,7 @@ test('among all sessions a quiet session still heads its running subagent, so th
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }) as never)
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 8, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/Q.jsonl', mtime: now - 40 * 60e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 3600e3).toISOString(), title: 'Quiet lead' },
     { path: '/p/Q/subagents/agent-b1.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), meta: { description: 'Busy helper' } },
   ] } } })
@@ -542,6 +542,7 @@ test('among all sessions a quiet session still heads its running subagent, so th
 // shared store, and every Python start in `runs`. The scanner answers with `scan`.
 const DAY = '/h/.codex/sessions/2026/11/01'
 const SID = 'S1'
+const RECORDS = '/h/.claude/sessions'
 const start = 1793500000000
 function session(on: On) {
   const world = {
@@ -570,6 +571,11 @@ function session(on: On) {
     hold: undefined as Promise<void> | undefined,
     argvs: [] as string[][],
     copied: [] as string[],
+    // What the chats' processes say in their records, by file name, each with the time it was written; and the engine
+    // of this one, which an older engine leaves out.
+    records: {} as Record<string, [object, number]>,
+    state: undefined as { status: string; waitingFor?: string } | undefined,
+    reads: 0,
   }
   // On Windows the engine hands the hooks a resolved path (C:\h\...); the fake disk keeps the paths the mod asked for.
   const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
@@ -586,11 +592,17 @@ function session(on: On) {
   on('agent.list', () => ({ value: [] }))
   on('env.get', (_, e) => ({ value: world.env[e.name] }) as never)
   on('ui.copy', (_, e) => { world.copied.push((e as { text: string }).text); return { value: { isCopied: true } } as never })
-  on('fs.read', () => ({ value: '{"version":"1"}' }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '', state: world.state } }) as never)
+  on('fs.read', (_, e) => {
+    const p = posix((e as { path: string }).path), r = world.records[p.split('/').pop()!]
+    if (p.startsWith(RECORDS)) world.reads++
+    return { value: p.startsWith(RECORDS) ? JSON.stringify(r![0]) : '{"version":"1"}' } as never
+  })
   on('store.get', (_, e) => { world.gets[e.key] = (world.gets[e.key] ?? 0) + 1; return { value: world.store[e.key] } })
   on('store.set', (_, e) => { world.store[e.key] = e.value; return { value: undefined } as never })
   on('fs.list', (_, e) => {
     const dir = posix((e as { path: string }).path)
+    if (dir === RECORDS) return { value: Object.entries(world.records).map(([name, [r, mtimeMs]]) => ({ name, kind: 'file', size: JSON.stringify(r).length, mtimeMs, isLink: false })) } as never
     world.lists++
     if (dir !== DAY) throw new Error('ENOENT')
     return { value: Object.keys(world.disk).filter(p => p.startsWith(dir + '/')).map(entry) } as never
@@ -626,7 +638,7 @@ test('a quiet session starts Python for the shared scan once a minute, and for a
   // Load: the shared scan and one look back through the journal.
   await clock.advance(6000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(8)
+  expect((w.store.allScan as { v: number }).v).toBe(9)
   await clock.advance(30000)
   expect(w.runs).toHaveLength(2)
   // A new rollout is read on its own at the next beat.
@@ -746,7 +758,7 @@ test('closing the pane in another chat arrives within twelve seconds, and the st
 test("a chat reads another's fresh scan instead of making its own, and a stale one starts a scan the next chat honors", async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  w.store.allScan = { v: 8, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  w.store.allScan = { v: 9, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['ended'])
@@ -771,7 +783,7 @@ test("a record of another version is left alone: its rows are not drawn and this
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(8)
+  expect((w.store.allScan as { v: number }).v).toBe(9)
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
   await ui.press({ key: 's-all' })
   expect(await ui.find({ text: /Old record row/ } as never)).toBeUndefined()
@@ -799,7 +811,7 @@ test('a change in a child session waits for a scan newer than itself, however fr
 test('a scan that failed leaves the record as it was', async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  const kept = { v: 8, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  const kept = { v: 9, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   w.store.allScan = kept
   w.scan = {}
   await $.session.start(START)
@@ -880,6 +892,176 @@ test('the All tab keeps the shared scan at 5 s while anything moves and 10 s whi
   await ui.unmount()
 })
 
+test("a chat that waits for its person is marked and named, counted in either tab, and shown alone by a press on the count", async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on), now = Date.now()
+  const chat = (id: string, title: string) => ({ path: `/p/${id}.jsonl`, mtime: now - 1800e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: new Date(now - 48 * 3600e3).toISOString(), title, entry: 'claude-desktop' })
+  w.scan.claude = [chat('ask', 'Migrate the schema'), chat('work', 'Long build'), { ...chat('x', ''), path: '/p/ask/subagents/agent-a.jsonl', mtime: now, over: false, meta: { description: 'Its helper' } }]
+  w.scan.states = { ask: { is: 'waiting', at: now - 300e3, for: 'permission prompt' }, work: { is: 'busy', at: now - 960e3 } }
+  w.state = { status: 'idle' }
+  await $.session.start(START)
+  await clock.advance(3000)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+    const titles = async () => ((await ui.findAll({ type: 'Button' } as never)) as { key?: string; text?: string }[]).filter(b => b.key?.startsWith('t')).map(b => b.text)
+    const marks = async () => surface === 'desktop' ? ((await ui.findAll({ type: 'Svg' } as never)) as { props: { alt?: string } }[]).filter(m => m.props.alt === 'needs you').length
+      : (await ui.findAll({ type: 'Text', text: /^\?$/ } as never) as unknown[]).length
+    const count = async () => ((await ui.find({ type: 'Button', key: 'cb-asks' } as never)) as { text?: string } | undefined)?.text
+    // Under this session, whose own rows wait for nobody: the count alone, with its mark.
+    expect([await titles(), await count(), await marks()]).toEqual([['Main session'], '1 needs you', 1])
+    // A press goes to that chat among all sessions, its row marked and named, with the minutes it has waited in amber.
+    await ui.press({ key: 'cb-asks' })
+    expect([await titles(), await count(), await marks()]).toEqual([['Migrate the schema'], '1 needs you', 2])
+    expect(await ui.find({ type: 'Text', text: /^ needs you $/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /^5m$/ }))?.props).toMatchObject({ color: '#e8b23a', bold: true })
+    expect((await ui.find({ type: 'Button', key: 's-all' } as never))?.props).toMatchObject({ variant: 'primary' })
+    // Its details say what for, and how long ago the chat began.
+    await ui.press({ key: 't/p/ask.jsonl' })
+    expect([!!(await ui.find({ type: 'Text', text: /^a permission$/ })), !!(await ui.find({ type: 'Text', text: /^2d0h ago$/ }))]).toEqual([true, true])
+    await ui.press({ key: 't/p/ask.jsonl' })
+    // Pressed again, the rest are back: a chat at work through a long call for 16 minutes, however quiet, and the agent.
+    await ui.press({ key: 'cb-asks' })
+    expect([(await titles()).sort(), !!(await ui.find({ type: 'Text', text: /^16m$/ }))]).toEqual([['Its helper', 'Long build', 'Migrate the schema'], true])
+    // Its project's pill has it in amber.
+    const pill = surface === 'desktop' ? ((await ui.findAll({ type: 'Svg' } as never)) as unknown as { props: { alt?: string; source: string } }[]).find(m => m.props.alt === 'claude 2/3')?.props.source.match(/#e8b23a/g)?.length
+      : (await ui.findAll({ type: 'Text', text: /^■$/ } as never) as { props: { color?: string } }[]).filter(m => m.props.color === '#e8b23a').length
+    expect(pill).toBe(1)
+    // The running ones and the waiting ones are a choice of one, and a tab opens whole, pressed anew as well.
+    await ui.press({ key: 'cb-running' })
+    expect((await titles()).sort()).toEqual(['Its helper', 'Long build', 'Migrate the schema'])
+    await ui.press({ key: 'cb-asks' })
+    expect(await titles()).toEqual(['Migrate the schema'])
+    await ui.press({ key: 's-all' })
+    expect(await titles()).toHaveLength(3)
+    await ui.press({ key: 'cb-asks' })
+    await ui.press({ key: 's-proj' })
+    await ui.press({ key: 's-all' })
+    expect(await titles()).toHaveLength(3)
+    // A folded root does not hide one that waits under it from who asks for them.
+    const root = ((await ui.findAll({ type: 'Button' } as never)) as { key?: string }[]).find(b => b.key?.startsWith('v'))!.key!
+    await ui.press({ key: root })
+    expect((await titles()).sort()).toEqual(['Long build', 'Migrate the schema'])
+    w.scan.states = { ...(w.scan.states as object), ask: { is: 'busy', at: now } }
+    w.scan.claude = [...(w.scan.claude as object[]), chat('kid', 'Started by it')].map(r => ((r as { path: string }).path === '/p/kid.jsonl' ? { ...r, by: 'ask', up: true } : r))
+    Object.assign(w.scan.states as object, { kid: { is: 'waiting', at: now } })
+    await clock.advance(12000)
+    expect((await titles()).sort()).toEqual(['Long build', 'Migrate the schema'])
+    await ui.press({ key: 'cb-asks' })
+    expect(await titles()).toEqual(['Migrate the schema', 'Started by it'])
+    // As it was, for the other surface.
+    w.scan.states = { ask: { is: 'waiting', at: now - 300e3, for: 'permission prompt' }, work: { is: 'busy', at: now - 960e3 } }
+    w.scan.claude = (w.scan.claude as { path: string }[]).filter(r => r.path !== '/p/kid.jsonl')
+    await ui.press({ key: 's-all' })
+    await ui.press({ key: root })
+    await clock.advance(12000)
+    await ui.press({ key: 's-proj' })
+    await ui.unmount()
+  }
+  // Answered, it leaves the count, and the list of those that wait says so rather than seem to load.
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  await ui.press({ key: 'cb-asks' })
+  w.scan.states = { ask: { is: 'busy', at: Date.now() } }
+  await clock.advance(12000)
+  expect([((await ui.find({ type: 'Button', key: 'cb-asks' } as never)) as { text?: string } | undefined)?.text, !!(await ui.find({ type: 'Text', text: /^No chat needs you\.$/ }))]).toEqual(['0 need you', true])
+  await ui.press({ key: 'cb-asks' })
+  expect(await ui.find({ type: 'Button', key: 'cb-asks' } as never)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a narrowing pane drops the words beside a waiting chat before its title gives way, then those of the count, and at last the running count', async ($, on) => {
+  const now = Date.now()
+  mock.clock(on, { now })
+  const rec = (path: string, more = {}) => ({ path, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', model: 'm', t0: new Date(now - 60e3).toISOString(), ...more })
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { claude: [rec('/p/s9.jsonl')], codex: [rec('/c/r.jsonl', { id: 'C1' })], states: { s9: { is: 'waiting', at: now } },
+    agy: [rec('/h/.gemini/antigravity-cli/brain/R1/.system_generated/logs/transcript.jsonl', { id: 'R1', up: true, busy: true })] } } })
+  // The count of those that wait takes 14 cells more on the terminal with its words, 4 without: 69 whole, 54 with no
+  // words, 46 by the marks and 40 with no checkboxes; past that the running count goes, and 35 do.
+  const steps = [[69, '2 Work', '1 needs you', '☑ 1', 'r'], [68, '2', '1', '☑ 1', 'r'], [45, '2', '1', '1', 'c'], [40, '2', '1', '1', 'c'], [39, undefined, '1', '1', 'c']] as const
+  for (const [bodyColumns, work, wait, count, drawn] of steps) {
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })
+    await ui.press({ key: 's-all' })
+    const text = async (key: string) => ((await ui.find({ type: 'Button', key } as never)) as { text?: string } | undefined)?.text
+    expect([await text('cb-running'), await text('cb-asks'), await text('cb-agy'), !!(await ui.find({ type: 'Box', key: drawn + '/p/s9.jsonl' } as never))]).toEqual([work, wait, count, true])
+    await ui.unmount()
+  }
+  // The words need twelve cells beside a title of twelve, in a row of one line and in a card.
+  for (const [surface, bodyColumns, words] of [['terminal', 68, true], ['terminal', 67, false], ['desktop', 63, true], ['desktop', 62, false], ['terminal', 32, true], ['terminal', 31, false], ['desktop', 32, true], ['desktop', 31, false]] as const) {
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })
+    await ui.press({ key: 's-all' })
+    expect([surface, bodyColumns, !!(await ui.find({ type: 'Text', text: /^ needs you $/ }))]).toEqual([surface, bodyColumns, words])
+    await ui.unmount()
+  }
+})
+
+test('beside a longer title the words cut it on a desktop, and wait for the whole of it on the terminal, which would wrap it', async ($, on) => {
+  const now = Date.now()
+  mock.clock(on, { now })
+  mock.store(on, { allScan: { v: 9, at: now, mins: 15, s: { codex: [], states: { s8: { is: 'waiting', at: now } },
+    claude: [{ path: '/p/s8.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', model: 'm', t0: new Date(now - 60e3).toISOString(), title: 'A title of thirty-two cells wide' }] } } })
+  for (const [surface, bodyColumns, words] of [['desktop', 96, true], ['terminal', 120, true], ['terminal', 119, false]] as const) {
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })
+    await ui.press({ key: 's-all' })
+    expect([surface, bodyColumns, !!(await ui.find({ type: 'Text', text: /^ needs you $/ }))]).toEqual([surface, bodyColumns, words])
+    await ui.unmount()
+  }
+})
+
+test("a chat's record that says something new brings the next scan in seconds, if this list draws the chat or it began or ceased to wait for its person", async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  const says = (name: string, sessionId: string, status: string) => { w.records[name] = [{ sessionId, status }, Date.now()] }
+  const chat = (id: string, more = {}) => ({ path: `/p/${id}.jsonl`, mtime: Date.now() - 1800e3, tokIn: 1, tokOut: 1, cwd: '/x/Other', t0: new Date(start).toISOString(), title: id, ...more })
+  // Every scan reads what the records say at the time.
+  const world = () => { w.scan.states = Object.fromEntries(Object.values(w.records).map(([r]) => [(r as { sessionId: string }).sessionId, { is: (r as { status: string }).status, at: Date.now() }])) }
+  w.scan.claude = [chat('kid', { desktop: { id: 'local_k', kind: 'code', parent: SID } }), chat('far')]
+  says('1.json', 'kid', 'busy'), says('2.json', 'far', 'busy'), says('3.json', SID, 'idle')
+  world()
+  await $.session.start(START)
+  await clock.advance(12000)
+  const shared = () => w.modes().filter(m => m === 'all').length
+  const after = async (name: string, sid: string, status: string) => {
+    const before = shared()
+    says(name, sid, status), world()
+    await clock.advance(9000)
+    return shared() - before
+  }
+  // The same word again, or a stranger's at work or done: no reason. Each record is read once for each change.
+  const reads = w.reads
+  expect([await after('1.json', 'kid', 'busy'), await after('2.json', 'far', 'idle'), w.reads - reads]).toEqual([0, 0, 2])
+  expect(await after('2.json', 'far', 'waiting')).toBe(1)
+  expect(await after('2.json', 'far', 'busy')).toBe(1)
+  expect(await after('1.json', 'kid', 'idle')).toBe(1)
+})
+
+test("this session's row and its status line go by the engine: at work while its agents are, waiting for its person, idle", async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  w.scan.claude = [{ path: '/p/kid.jsonl', mtime: Date.now(), tokIn: 900, tokOut: 100, cwd: '/x/Other', t0: new Date(start).toISOString(), title: 'Kid', desktop: { id: 'local_k', kind: 'code', parent: SID } }]
+  // The scan has this chat's own journal too, and an older word of it: the count takes the engine's.
+  w.scan.claude = [...(w.scan.claude as object[]), { path: `/p/${SID}.jsonl`, mtime: Date.now(), tokIn: 0, tokOut: 0, cwd: '/x/Proj', t0: new Date(start).toISOString() }]
+  w.scan.states = { kid: { is: 'waiting', at: start }, [SID]: { is: 'waiting', at: start } }
+  w.state = { status: 'busy' }
+  await $.session.start(START)
+  await clock.advance(6000)
+  // The child that waits is told in the status line too.
+  expect(w.line).toBe('Agents: 1 needs you · 1k tok.')
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  const own = async () => ((await ui.find({ type: 'Box', key: 'rmain' } as never)) as { children?: unknown[] })
+  expect(((await ui.find({ type: 'Button', key: 'cb-asks' } as never)) as { text?: string }).text).toBe('1 needs you')
+  const dot = async () => JSON.stringify((await own()).children?.[0]).match(/"color":"(#\w+)".*?"([●?])"/)?.slice(1)
+  expect(await dot()).toEqual(['#3fcf7f', '●'])
+  // Its turn over, its background agent still at work: the engine's word stands.
+  await $.turn.complete({ isAborted: false } as never).catch(() => undefined)
+  expect(await dot()).toEqual(['#3fcf7f', '●'])
+  w.state = { status: 'waiting', waitingFor: 'input needed' }
+  await clock.advance(3000)
+  expect([await dot(), ((await ui.find({ type: 'Button', key: 'cb-asks' } as never)) as { text?: string }).text]).toEqual([['#e8b23a', '?'], '2 need you'])
+  w.state = { status: 'idle' }
+  await clock.advance(3000)
+  expect(await dot()).toEqual(['#6c7284', '●'])
+  await ui.unmount()
+})
+
 test("this session's tab is drawn from the shared scan: its child session, its title, a run in its project", async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
@@ -911,9 +1093,10 @@ test("a chat this session's shell started sits under it with a terminal's mark, 
   // Its journal began a second later; quiet for minutes since, while its process is at work. The shell it descends
   // from began the second the command went out, which is what names it; a subagent of its own hangs under it.
   w.scan.claude = [
-    { path: '/p/run.jsonl', mtime: Date.now() - 300e3, tokIn: 5, tokOut: 2, cwd: '/x/Tool', t0: new Date(Date.now() + 1000).toISOString(), entry: 'claude-desktop', model: 'claude-opus-5-5', by: SID, busy: true, up: true, shellAt: Math.floor(Date.now() / 1000) },
+    { path: '/p/run.jsonl', mtime: Date.now() - 300e3, tokIn: 5, tokOut: 2, cwd: '/x/Tool', t0: new Date(Date.now() + 1000).toISOString(), entry: 'claude-desktop', model: 'claude-opus-5-5', by: SID, up: true, shellAt: Math.floor(Date.now() / 1000) },
     { path: '/p/run/subagents/agent-a1.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Tool', t0: new Date(Date.now() + 2000).toISOString(), model: 'claude-opus-5-5', meta: { description: 'Helper of the run' } },
   ]
+  w.scan.states = { run: { is: 'busy' } }
   await clock.advance(3000)
   for (const [surface, bodyColumns] of [['desktop', 80], ['terminal', 80], ['desktop', 110]] as const) {
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns } as never })

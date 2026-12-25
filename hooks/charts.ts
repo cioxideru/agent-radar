@@ -73,6 +73,11 @@ export const TERM_MARK =
   '<path d="M3.8 5L6.8 8L3.8 11" fill="none" stroke="#FAF6EF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
   '<path d="M8.6 11.1H12.2" stroke="#D97757" stroke-width="1.9" stroke-linecap="round"/>'
 
+// Our own mark for a chat that waits for its person, in the place of a row's dot: a question on an amber disc.
+export const ASK_MARK =
+  '<circle cx="8" cy="8" r="7.4" fill="#e8b23a"/>' +
+  '<path d="M5.8 6.3a2.2 2.2 0 1 1 3.3 1.9C8.3 8.7 8 9 8 9.8" fill="none" stroke="#1f2025" stroke-width="1.7" stroke-linecap="round"/><circle cx="8" cy="12.2" r="1.05" fill="#1f2025"/>'
+
 // Our own watch mark, for a Monitor among the background commands: an open eye that keeps looking, drawn in the
 // pane's muted gray with no tile, as the plain commands' prompt is, and readable on light and dark panes alike.
 export const WATCH_MARK =

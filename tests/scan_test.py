@@ -105,6 +105,28 @@ with tempfile.TemporaryDirectory() as home:
     assert [(r['tokIn'], r['tokOut'], r['reasoning']) for r in back] == [(40, 74, 35)], back
     assert {r['path'].split('/')[-1] for r in scan(home, 'ended', '0', P + 'S1.jsonl')['recs']} == {'S1.jsonl', 'agent-a1.jsonl', 'agent-a2.jsonl'}
 
+    # Whether a chat's last turn is over, by its journal's lines: a reply that calls no tool ends it, a person may cut it
+    # short, a word to it begins the next, a tool's result begins none; a subagent's last call hands its report back.
+    says = lambda why, *tools: dict(reply, timestamp=iso(FRESH), message=dict(reply['message'], stop_reason=why, content=[{'type': 'tool_use', 'name': n, 'input': {}} for n in tools]))
+    brought = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'ok'}]}}
+    stopped = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': '[Request interrupted by user for tool use]'}]}}
+    # And a Codex thread's, by the events that open and close its turns.
+    event = lambda kind, t=FRESH: {'timestamp': iso(t), 'type': 'event_msg', 'payload': {'type': kind}}
+    on, off, stop = event('task_started'), event('task_complete'), event('turn_aborted')
+    cases = {'E1': [], 'E2': [says('tool_use', 'Bash')], 'E3': [says('tool_use', 'Bash'), brought, says('end_turn')], 'E4': [says('end_turn'), user], 'E5': [says('tool_use', 'Bash'), brought, stopped],
+             'E6': [stopped, user], 'E7': [says('tool_use', 'SubagentHandback'), brought], 'E8': [says(None)],
+             'F1': [on], 'F2': [on, off], 'F3': [on, stop], 'F4': [on, stop, on, off], 'F5': [on, off, event('task_started', FRESH + 9)]}
+    where = {k: P + k + '.jsonl' if k < 'F' else C + 'rollout-2026-10-16T10-09-00-' + k + '.jsonl' for k in cases}
+    for k, lines in cases.items():
+        write(where[k], [user, *lines] if k < 'F' else [meta(k, t=FRESH), *lines], FRESH)
+    seen = scan(home, 'all', '15')
+    ends = {r['path'][-8:-6]: (r.get('over'), r.get('cut')) for k in ('claude', 'codex') for r in seen[k]}
+    assert {k: ends[k] for k in cases} == {'E1': (False, False), 'E2': (False, False), 'E3': (True, False), 'E4': (False, False), 'E5': (True, True), 'E6': (False, False), 'E7': (True, False), 'E8': (False, False),
+                                           'F1': (False, False), 'F2': (True, False), 'F3': (True, True), 'F4': (True, False), 'F5': (False, False)}, ends
+    assert next(r for r in seen['codex'] if r['id'] == 'F5')['turn'] == iso(FRESH + 9)
+    for p in where.values():
+        os.remove(p)
+
     # A chat Remote Control holds open: listed while quiet, titled from beside its journal, and only while alive.
     # A Desktop chat with Remote Control on, and a record whose process is gone, stay out.
     write(P + 'R1.jsonl', [user], OLD)
@@ -247,8 +269,8 @@ with tempfile.TemporaryDirectory() as home:
         json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy'}, open(home + '/.claude/sessions/6.json', 'w'))
         run = scan(home, 'all', '15')
         rows = {r['path'].split('/')[-1]: r for r in run['claude']}
-        assert (rows['L1.jsonl']['by'], rows['L1.jsonl']['busy']) == ('L0', True), rows.get('L1.jsonl')
-        assert rows['L0.jsonl']['by'] is None and not rows['L0.jsonl']['busy'], sorted(rows)
+        assert (rows['L1.jsonl']['by'], run['states']['L1']['is']) == ('L0', 'busy'), rows.get('L1.jsonl')
+        assert rows['L0.jsonl']['by'] is None and 'L0' not in run['states'], sorted(rows)
         assert list(run['spawned']) == ['L1'] and run['spawned']['L1'][0] == 'L0', run['spawned']
         # Its process lives, and the link tells when the process right under the starter began: the Bash call's shell.
         assert rows['L1.jsonl']['up'] and rows['L0.jsonl']['up'] and abs(rows['L1.jsonl']['shellAt'] - born) < 30, rows['L1.jsonl']
@@ -261,13 +283,39 @@ with tempfile.TemporaryDirectory() as home:
         assert scan(home, 'all', '15')['spawned'] == {}
         json.dump({'sessionId': 'L1', 'pid': kid, 'status': 'busy', 'procStart': began}, open(home + '/.claude/sessions/6.json', 'w'))
         assert list(scan(home, 'all', '15')['spawned']) == ['L1'], began
+        os.remove(home + '/.claude/sessions/6.json')
+        # What each living chat says of itself, by its id: at work, idle, or waiting for its person, for what and since
+        # when, the last to say so of two processes in one. One at work or waiting is listed however quiet, one idle is
+        # not. A record whose process is gone, or is another's by now, says nothing, a Desktop chat's too.
+        says = {'W1': ('waiting', 7, kid, 'input needed'), 'W2': ('busy', 5, kid, None), 'W3': ('idle', 5, kid, None), 'W4': ('busy', 5, gone.pid, None)}
+        for i, (sid, (word, at, pid, what)) in enumerate([*says.items(), ('W1', ('idle', 6, tree.pid, None)), ('W5', ('waiting', 9, kid, None)),
+                                                          ('W2', ('idle', 4, tree.pid, None)), ('W3', ('idle', 4, tree.pid, None))]):
+            write(P + sid + '.jsonl', [user, reply], OLD)
+            json.dump({'sessionId': sid, 'pid': pid, 'hostSessionId': 'local_w', 'status': word, 'statusUpdatedAt': at, 'waitingFor': what,
+                       **({'procStart': wrong} if sid == 'W5' else {'procStart': began} if pid == kid else {})}, open(home + '/.claude/sessions/9%d.json' % i, 'w'))
+        run = dict(scan(home, 'all', '15'), spawned=run['spawned'])
+        assert run['states'] == {k: {'is': v[0], 'at': v[1], 'for': v[3], 'pid': v[2]} for k, v in says.items() if k != 'W4'}, run['states']
+        assert {r['path'][-8:-6] for r in run['claude']} & {'W1', 'W2', 'W3', 'W4', 'W5'} == {'W1', 'W2'}, run['claude']
+        # A record that changes while the journals are read is told as it is after them.
+        later = json.dumps(dict(json.load(open(home + '/.claude/sessions/92.json')), status='waiting', statusUpdatedAt=8))
+        open(home + '/slow.py', 'w', encoding='utf-8').write(code.replace('def withDesk(r, desk):', 'def withDesk(r, desk):\n    open(H + "/.claude/sessions/92.json", "w").write(%r)' % later))
+        assert scan(home, 'all', '15', script=home + '/slow.py')['states']['W3']['is'] == 'waiting'
+        # The process table is asked for a record the last scan did not have, and for no other of Desktop's.
+        if sys.platform != 'win32':
+            write(home + '/bin/ps', '#!/bin/sh\ntouch %s/asked\nexit 1\n' % home, now)
+            os.chmod(home + '/bin/ps', 0o755)
+            for f in set(os.listdir(home + '/.claude/sessions')) - {'90.json', '91.json', '92.json'}:
+                os.remove(home + '/.claude/sessions/' + f)
+            for last, asked in ((run, False), ({}, True)):
+                scan(home, 'all', '15', stdin=json.dumps(last), path=home + '/bin:')
+                assert os.path.exists(home + '/asked') == asked, asked
     finally:
         end(tree, kid)
-    for f in ('5', '6'):
-        os.remove(home + '/.claude/sessions/' + f + '.json')
+    for f in os.listdir(home + '/.claude/sessions'):
+        os.remove(home + '/.claude/sessions/' + f)
     write(P + 'L1.jsonl', [user, reply], FRESH)
     after = {r['path'].split('/')[-1]: r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': run['spawned']}))['claude']}
-    assert (after['L1.jsonl']['by'], after['L1.jsonl']['busy'], after['L1.jsonl']['up']) == ('L0', False, False) and 'L0.jsonl' in after, after.get('L1.jsonl')
+    assert (after['L1.jsonl']['by'], after['L1.jsonl']['up']) == ('L0', False) and 'L0.jsonl' in after, after.get('L1.jsonl')
     assert after['L1.jsonl']['shellAt'] == run['spawned']['L1'][2]
     stale = {'L1': ['L0', now - 2 * 86400]}
     assert next(r for r in scan(home, 'all', '15', stdin=json.dumps({'spawned': stale}))['claude'] if r['path'].endswith('/L1.jsonl'))['by'] is None
