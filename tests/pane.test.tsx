@@ -183,7 +183,7 @@ test('the THKG column and the details show the share of the output spent thinkin
   const now = Date.now()
   mock.clock(on, { now })
   const row = (path: string, title: string, reasoning?: number) => ({ path, mtime: now, tokIn: 10, tokOut: 2000, reasoning, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title })
-  mock.store(on, { allScan: { v: 6, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
+  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [row('/p/t1.jsonl', 'Deep thinker', 880), row('/p/t2.jsonl', 'Older journal')] } } })
   const press = async (ui: { find: (q: never) => Promise<unknown>; press: (q: { key: string }) => Promise<unknown> }, title: RegExp) =>
     ui.press({ key: ((await ui.find({ type: 'Button', text: title } as never)) as { key: string }).key })
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -208,7 +208,7 @@ test('TIME is as wide as its longest time, centered on the desktop as the column
   mock.clock(on, { now })
   const row = (path: string, title: string, ago: number, quiet = 0) => ({ path, mtime: now - quiet, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - ago).toISOString(), title })
   // One running for 37 minutes, one quiet for five after 3h15m.
-  mock.store(on, { allScan: { v: 6, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', (3 * 60 + 15) * 60e3, 5 * 60e3)] } } })
+  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [row('/p/a.jsonl', 'Minutes', 37 * 60e3), row('/p/b.jsonl', 'Hours', (3 * 60 + 15) * 60e3, 5 * 60e3)] } } })
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface, component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
     await ui.press({ key: 's-all' })
@@ -335,7 +335,7 @@ test('the All scope reuses a fresh scan another chat left in the store', async (
   on('process.run', () => { runs++; return { value: { exitCode: 1, stdout: '', stderr: '' } } as never })
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 6, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/s9.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Shared scan row' },
   ] } } })
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
@@ -352,7 +352,7 @@ test("this chat's own session title stands out on a tint", async ($, on) => {
     next({ ...e, value: [main, ...e.value.filter(a => (a as { id: string }).id !== 'main')] })) as never)
   // A fresh All scan holding this session's journal and another chat's.
   mock.clock(on, { now: Date.now() })
-  mock.store(on, { allScan: { v: 6, at: Date.now(), mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 7, at: Date.now(), mins: 15, s: { codex: [], claude: [
     { path: '/p/S1.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Own journal row' },
     { path: '/p/S2.jsonl', mtime: Date.now(), tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Other chat row' },
   ] } } })
@@ -478,7 +478,7 @@ test('a chat Remote Control holds open stays listed under its own mark, past the
   const now = Date.now()
   const quiet = { tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 864e5).toISOString(), mtime: now - 3600e3 }
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 6, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
     { ...quiet, path: '/p/R.jsonl', title: 'Held chat', entry: 'remote-control', live: true },
     { ...quiet, path: '/p/E.jsonl', title: 'Ended chat', entry: 'remote-control' },
     ...Array.from({ length: 50 }, (_, i) => ({ path: `/p/n${i}.jsonl`, mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), title: 'Newer ' + i })),
@@ -501,7 +501,7 @@ test('among all sessions a quiet session still heads its running subagent, so th
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }) as never)
   const now = Date.now()
   mock.clock(on, { now })
-  mock.store(on, { allScan: { v: 6, at: now, mins: 15, s: { codex: [], claude: [
+  mock.store(on, { allScan: { v: 7, at: now, mins: 15, s: { codex: [], claude: [
     { path: '/p/Q.jsonl', mtime: now - 40 * 60e3, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 3600e3).toISOString(), title: 'Quiet lead' },
     { path: '/p/Q/subagents/agent-b1.jsonl', mtime: now, tokIn: 1, tokOut: 1, cwd: '/x/Proj', t0: new Date(now - 60e3).toISOString(), meta: { description: 'Busy helper' } },
   ] } } })
@@ -545,6 +545,8 @@ function session(on: On) {
     // Programs this machine lacks, the -c line of the last scan, every command run, and what went to the clipboard.
     missing: [] as string[],
     code: '',
+    // Holds the shared scan back until it is let go, as gigabytes of journals do.
+    hold: undefined as Promise<void> | undefined,
     argvs: [] as string[][],
     copied: [] as string[],
   }
@@ -577,7 +579,7 @@ function session(on: On) {
     if (!world.disk[p]) throw new Error('ENOENT')
     return { value: entry(p) } as never
   })
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const argv = (e as { argv: string[] }).argv
     if (argv[0] === 'uname') return { value: { exitCode: 0, stdout: world.uname, stderr: '' } } as never
     const code = argv.indexOf('-c')
@@ -588,6 +590,7 @@ function session(on: On) {
     world.runs.push(argv.slice(code + 2))
     world.inputs.push(String((e as { init?: { stdin?: string } }).init?.stdin))
     const mode = argv[code + 2]!
+    if (mode === 'all') await world.hold
     const answer = mode === 'ended' ? { done: {}, at: {}, bg: [], recs: world.recs } : mode.startsWith('codex:') ? { codex: [], claude: world.kin } : world.scan
     return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } } as never
   })
@@ -602,7 +605,7 @@ test('a quiet session starts Python for the shared scan once a minute, and for a
   // Load: the shared scan and one look back through the journal.
   await clock.advance(6000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(6)
+  expect((w.store.allScan as { v: number }).v).toBe(7)
   await clock.advance(30000)
   expect(w.runs).toHaveLength(2)
   // A new rollout is read on its own at the next beat.
@@ -722,7 +725,7 @@ test('closing the pane in another chat arrives within twelve seconds, and the st
 test("a chat reads another's fresh scan instead of making its own, and a stale one starts a scan the next chat honors", async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  w.store.allScan = { v: 6, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  w.store.allScan = { v: 7, at: start + 2000, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['ended'])
@@ -731,8 +734,10 @@ test("a chat reads another's fresh scan instead of making its own, and a stale o
   w.store.scanning = clock.now()
   await clock.advance(3000)
   expect(w.modes()).toEqual(['ended'])
-  // That chat went away with its scan unmade: the mark runs out and the next look scans.
-  await clock.advance(3000)
+  await clock.advance(39000)
+  expect(w.modes()).toEqual(['ended'])
+  // That chat went away with its scan unmade: the mark runs out, and the next look scans.
+  await clock.advance(6000)
   expect(w.modes()).toEqual(['ended', 'all'])
   expect((w.store.allScan as { at: number }).at).toBeGreaterThan(start + 60000)
 })
@@ -745,7 +750,7 @@ test("a record of another version is left alone: its rows are not drawn and this
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toEqual(['all', 'ended'])
-  expect((w.store.allScan as { v: number }).v).toBe(6)
+  expect((w.store.allScan as { v: number }).v).toBe(7)
   const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
   await ui.press({ key: 's-all' })
   expect(await ui.find({ text: /Old record row/ } as never)).toBeUndefined()
@@ -773,13 +778,64 @@ test('a change in a child session waits for a scan newer than itself, however fr
 test('a scan that failed leaves the record as it was', async ($, on) => {
   const clock = mock.clock(on, { now: start })
   const w = session(on)
-  const kept = { v: 6, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
+  const kept = { v: 7, at: start - 3600e3, mins: 15, s: { codex: [], claude: [], dirs: [DAY] } }
   w.store.allScan = kept
   w.scan = {}
   await $.session.start(START)
   await clock.advance(3000)
   expect(w.modes()).toContain('all')
   expect(w.store.allScan).toEqual(kept)
+})
+
+test('a scan that takes long or fails holds up nothing the engine tells, and is not started again beside itself', async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  let go = () => {}
+  w.hold = new Promise<void>(r => { go = r })
+  w.scan.titles = { [SID]: 'Title from Desktop' }
+  await $.session.start(START)
+  await clock.advance(24000)
+  expect(w.modes().filter(m => m === 'all')).toHaveLength(1)
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  // The context's fill needs no scan, and neither does the load's look back, which is taken when it is in.
+  expect(await ui.find({ type: 'Text', text: /^10%$/ })).toBeDefined()
+  expect(w.modes()).toContain('ended')
+  expect(await ui.find({ text: /Title from Desktop/ } as never)).toBeUndefined()
+  go()
+  await clock.advance(6000)
+  expect(await ui.find({ text: /Title from Desktop/ } as never)).toBeDefined()
+  // One that fails is not tried again at every look, by this chat or another.
+  w.missing = ['python3']
+  const tries = () => w.argvs.filter(a => a[0] === 'python3').length
+  await clock.advance(60000)
+  const before = tries()
+  await clock.advance(39000)
+  expect(tries() - before).toBeLessThanOrEqual(1)
+  await ui.unmount()
+})
+
+test('a record with a journal not read to its end is gone on with in seconds, its context left out meanwhile', async ($, on) => {
+  const clock = mock.clock(on, { now: start })
+  const w = session(on)
+  const long = { path: '/p/long.jsonl', mtime: Date.now(), tokIn: 5, tokOut: 5, ctx: 50, ctxWindow: 100, cwd: '/x/Proj', t0: new Date().toISOString(), title: 'Long chat', desktop: { id: 'local_k', kind: 'code', parent: SID } }
+  w.scan.claude = [{ ...long, more: true }]
+  await $.session.start(START)
+  await clock.advance(30000)
+  const scans = () => w.modes().filter(m => m === 'all').length
+  // Past 5 s means every second beat, in a session that asks for a scan a minute.
+  expect(scans()).toBeGreaterThanOrEqual(4)
+  const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agent-radar', props: { bodyColumns: 110 } as never })
+  expect(await ui.find({ text: /Long chat/ } as never)).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeUndefined()
+  // What it was given goes back in with the next, which reads on from there.
+  expect(w.inputs.at(-1)).toContain('"more":true')
+  w.scan.claude = [long]
+  await clock.advance(9000)
+  expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeDefined()
+  const done = scans()
+  await clock.advance(48000)
+  expect(scans()).toBe(done)
+  await ui.unmount()
 })
 
 test('the All tab keeps the shared scan at 5 s while anything moves and 10 s while nothing does', async ($, on) => {

@@ -9,7 +9,7 @@ H = os.path.expanduser('~').replace(os.sep, '/')
 cache, last = {}, {}
 try:
     last = json.loads(sys.stdin.buffer.read().decode('utf-8', 'replace') or '{}') if not sys.stdin.isatty() else {}
-    cache = {r['path']: r for k in ('codex', 'claude') for r in (last.get(k) or [])}
+    cache = {r['path']: r for k in ('codex', 'claude', 'kept') for r in (last.get(k) or [])}
 except (ValueError, OSError, AttributeError):
     pass
 
@@ -28,13 +28,42 @@ def stats(paths):
 def recent(paths):
     return {p: st for p, st in stats(paths).items() if now - st.st_mtime <= mins * 60 or p in extra}
 
+# A journal only grows, and one chat's may hold gigabytes: a changed one is read on from where the last scan stopped
+# ('at', in bytes), with the counts it left in the row and in its 'go'. A scan reads for 12 s, well within the time the
+# mod gives it, or all it read would be lost: a journal it did not get to the end of is marked 'more', and the next scan
+# goes on there. A load's look back is made once and reads to the end.
+UNTIL = now + 12 if mode != 'ended' else float('inf')
+
 def parse(p, st, read):
     r = cache.get(p)
-    if r and abs(r.get('mtime', 0) - st.st_mtime * 1000) < 1 and r.get('size') == st.st_size:
+    if r and abs(r.get('mtime', 0) - st.st_mtime * 1000) < 1 and r.get('size') == st.st_size and not r.get('more'):
         return r
-    r = read(p, st.st_mtime)
+    if not (r and r.get('at')) or not ends(p, r['at']):
+        r = {'at': 0}
+    r = read(p, st.st_mtime, r)
     r['size'] = st.st_size
     return r
+
+def ends(p, at):
+    # Whether a line still ends where the last scan stopped: a journal cut short or replaced is read anew.
+    with open(p, 'rb') as f:
+        f.seek(at - 1)
+        return f.read(1) == b'\n'
+
+def lines(p, r):
+    # The journal's lines past 'at', which moves on with them; one still being written waits for the next scan. Time up
+    # or not, every journal gives a megabyte, so each row has its start, its folder and its model.
+    r.pop('more', None)
+    with open(p, 'rb', 1 << 20) as f:
+        n = f.seek(r['at'])
+        for l in f:
+            if not l.endswith(b'\n'):
+                return
+            if r['at'] - n > 1 << 20 and time.time() > UNTIL:
+                r['more'] = True
+                return
+            r['at'] += len(l)
+            yield l
 
 BINS = 32
 
@@ -44,141 +73,137 @@ def iso(t):
     except (AttributeError, ValueError):
         return None
 
-def series(points):
-    # points: (unix time, value); returns BINS sums from the first point to the last.
-    pts = [(t, v) for t, v in points if t]
+def plot(pts, t, v):
+    # A sparkline that grows: sums over equal spans of time from the first point on ('a'), a second each at first. Past
+    # twice BINS of them each two become one, so there are always enough to draw and never many to keep.
+    if not t:
+        return
     if not pts:
-        return []
-    a, b = min(t for t, _ in pts), max(t for t, _ in pts)
-    out = [0] * BINS
-    for t, v in pts:
-        out[min(BINS - 1, int((t - a) / max(b - a, 1) * BINS))] += v
-    return out
+        pts.update(a=t, w=1, v=[])
+    while (t - pts['a']) / pts['w'] >= 2 * BINS:
+        w = pts['v'] + [0] * (len(pts['v']) % 2)
+        pts['v'], pts['w'] = [x + y for x, y in zip(w[::2], w[1::2])], pts['w'] * 2
+    i = max(0, int((t - pts['a']) / pts['w']))
+    pts['v'] += [0] * (i + 1 - len(pts['v']))
+    pts['v'][i] += v
 
 def load(l):
     try:
-        return json.loads(l)
+        return json.loads(l if isinstance(l, str) else l.decode('utf-8', 'replace'))
     except ValueError:
         return {}
 
-def codex(p, mt):
-    r = {'path': p, 'mtime': mt * 1000, 'tokIn': 0, 'tokOut': 0, 'started': 0, 'done': 0}
-    tools, pts, prev = {}, [], 0
-    with open(p, encoding='utf-8', errors='replace') as f:
-        for l in f:
-            head = l[:160]
-            if '"session_meta"' in head:
-                m = load(l).get('payload', {})
-                r.update(id=m.get('id'), cwd=m.get('cwd'), originator=m.get('originator'), t0=m.get('timestamp'),
-                         parent=m.get('parent_thread_id'), kind=m.get('thread_source'))
-                spawn = ((m.get('source') or {}).get('subagent') or {}) if isinstance(m.get('source'), dict) else {}
-                spawn = spawn.get('thread_spawn') if isinstance(spawn, dict) else None
-                if isinstance(spawn, dict) and spawn.get('agent_path'):
-                    r['title'] = spawn['agent_path'].rsplit('/', 1)[-1].replace('_', ' ')
-            elif '"turn_context"' in head:
-                c = load(l).get('payload', {})
-                r['model'] = c.get('model')
-                r['effort'] = c.get('effort') or c.get('reasoning_effort')
-            elif '"token_count"' in head:
-                d = load(l)
-                pl = d.get('payload', {})
-                info = pl.get('info') or {}
-                u = info.get('total_token_usage') or {}
-                if not u:
-                    continue
-                r['tokIn'], r['tokOut'] = u.get('input_tokens', 0), u.get('output_tokens', 0)
-                r['cacheRead'], r['reasoning'] = u.get('cached_input_tokens', 0), u.get('reasoning_output_tokens', 0)
-                r['ctx'] = (info.get('last_token_usage') or {}).get('input_tokens')
-                r['ctxWindow'] = info.get('model_context_window')
-                lim = (pl.get('rate_limits') or {}).get('primary') or {}
-                if lim.get('used_percent') is not None:
-                    r['limitPct'], r['limitWindow'] = lim['used_percent'], lim.get('window_minutes')
-                pts.append((iso(d.get('timestamp')), r['tokOut'] - prev))
-                prev = r['tokOut']
-            elif '"function_call"' in head or '"custom_tool_call"' in head:
-                n = load(l).get('payload', {}).get('name') or '?'
-                tools[n] = tools.get(n, 0) + 1
-            elif '"task_started"' in head:
-                r['started'] += 1
-            elif '"task_complete"' in head:
-                r['done'] += 1
-            elif '"user_message"' in head and 'title' not in r:
-                r['title'] = str(load(l).get('payload', {}).get('message', ''))[:140]
+def codex(p, mt, r):
+    r.update(path=p, mtime=mt * 1000)
+    if 'go' not in r:
+        r.update(tokIn=0, tokOut=0, started=0, done=0, requests=0, go={'tools': {}, 'pts': {}})
+    tools, pts = r['go']['tools'], r['go']['pts']
+    for l in lines(p, r):
+        head = l[:160].decode('ascii', 'replace')
+        if '"session_meta"' in head:
+            m = load(l).get('payload', {})
+            r.update(id=m.get('id'), cwd=m.get('cwd'), originator=m.get('originator'), t0=m.get('timestamp'),
+                     parent=m.get('parent_thread_id'), kind=m.get('thread_source'))
+            spawn = ((m.get('source') or {}).get('subagent') or {}) if isinstance(m.get('source'), dict) else {}
+            spawn = spawn.get('thread_spawn') if isinstance(spawn, dict) else None
+            if isinstance(spawn, dict) and spawn.get('agent_path'):
+                r['title'] = spawn['agent_path'].rsplit('/', 1)[-1].replace('_', ' ')
+        elif '"turn_context"' in head:
+            c = load(l).get('payload', {})
+            r['model'] = c.get('model')
+            r['effort'] = c.get('effort') or c.get('reasoning_effort')
+        elif '"token_count"' in head:
+            d = load(l)
+            pl = d.get('payload', {})
+            info = pl.get('info') or {}
+            u = info.get('total_token_usage') or {}
+            if not u:
+                continue
+            plot(pts, iso(d.get('timestamp')), u.get('output_tokens', 0) - r['tokOut'])
+            r['requests'] += 1
+            r['tokIn'], r['tokOut'] = u.get('input_tokens', 0), u.get('output_tokens', 0)
+            r['cacheRead'], r['reasoning'] = u.get('cached_input_tokens', 0), u.get('reasoning_output_tokens', 0)
+            r['ctx'] = (info.get('last_token_usage') or {}).get('input_tokens')
+            r['ctxWindow'] = info.get('model_context_window')
+            lim = (pl.get('rate_limits') or {}).get('primary') or {}
+            if lim.get('used_percent') is not None:
+                r['limitPct'], r['limitWindow'] = lim['used_percent'], lim.get('window_minutes')
+        elif '"function_call"' in head or '"custom_tool_call"' in head:
+            n = load(l).get('payload', {}).get('name') or '?'
+            tools[n] = tools.get(n, 0) + 1
+        elif '"task_started"' in head:
+            r['started'] += 1
+        elif '"task_complete"' in head:
+            r['done'] += 1
+        elif '"user_message"' in head and 'title' not in r:
+            r['title'] = str(load(l).get('payload', {}).get('message', ''))[:140]
     r['tools'] = sorted(tools.items(), key=lambda x: -x[1])[:6]
-    r['series'] = series(pts)
-    r['requests'] = len(pts)
+    r['series'] = pts.get('v', [])
     return r
 
-def claude(p, mt):
+def claude(p, mt, r):
     # launches: the codex exec Bash calls this journal made, kept with it so a cached journal still pairs its runs.
-    r = {'path': p, 'mtime': mt * 1000, 'launches': []}
-    usage, when, tools, turns = {}, {}, {}, 0
+    r.update(path=p, mtime=mt * 1000)
+    if 'go' not in r:
+        r.update(dict.fromkeys(('tokIn', 'tokOut', 'cacheRead', 'cacheWrite', 'requests', 'turns'), 0), launches=[],
+                 go={'own': 0, 'lent': 0, 'tools': {}, 'pts': {}, 'reply': [None, [0] * 5], 'at': 0})
+    go = r['go']
+    tools = go['tools']
     # A chat forked from another (a side question, a branch of the talk) starts as a copy of that chat's journal and
     # of its subagents' journals, whose lines still name the chat they were written in. Those lines are that chat's:
     # counted here they would give the fork its start, its tokens and its agents over again.
-    mine, own, lent = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"', 0, 0
-    with open(p, encoding='utf-8', errors='replace') as f:
-        for l in f:
-            if '"sessionId":"' in l and mine not in l:
-                lent += 1
-                if 'cwd' not in r and '"cwd"' in l:
-                    r['cwd'] = load(l).get('cwd') or r.get('cwd')
-                    if not r['cwd']:
-                        del r['cwd']
+    mine = b'"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')).encode() + b'"'
+    for l in lines(p, r):
+        if b'"sessionId":"' in l and mine not in l:
+            go['lent'] += 1
+            if 'cwd' not in r and b'"cwd"' in l:
+                r['cwd'] = load(l).get('cwd') or r.get('cwd')
+                if not r['cwd']:
+                    del r['cwd']
+            continue
+        go['own'] += 1
+        # The session's start and folder from its first lines, whatever kind they are: a session with no reply yet
+        # still has a prompt with a cwd.
+        if ('t0' not in r or 'cwd' not in r) and b'"timestamp"' in l:
+            d = load(l)
+            # In a fork a line that names no chat (a file snapshot) may be a copied one: its time is not the start.
+            if d.get('timestamp') and (not go['lent'] or mine in l):
+                r.setdefault('t0', d['timestamp'])
+            if d.get('cwd'):
+                r.setdefault('cwd', d['cwd'])
+        # A user line says so near its start, and one with a tool's result may be megabytes long: no looking through it
+        # for a reply. One quoting an assistant line (a journal read back into the chat) is a turn all the same.
+        if b'"type":"user"' in l[:400]:
+            r['turns'] += b'"tool_result"' not in l and b'"isMeta":true' not in l
+        elif b'"type":"assistant"' in l:
+            d = load(l)
+            if d.get('type') != 'assistant':
+                r['turns'] += d.get('type') == 'user' and not d.get('isMeta') and b'"tool_result"' not in l
                 continue
-            own += 1
-            # The session's start and folder from its first lines, whatever kind they are: a session with no reply yet
-            # still has a prompt with a cwd.
-            if ('t0' not in r or 'cwd' not in r) and '"timestamp"' in l:
-                d = load(l)
-                # In a fork a line that names no chat (a file snapshot) may be a copied one: its time is not the start.
-                if d.get('timestamp') and (not lent or mine in l):
-                    r.setdefault('t0', d['timestamp'])
-                if d.get('cwd'):
-                    r.setdefault('cwd', d['cwd'])
-            if '"type":"assistant"' in l:
-                d = load(l)
-                if d.get('type') != 'assistant':
-                    # A user line quoting an assistant line (a journal read back into the chat).
-                    turns += d.get('type') == 'user' and not d.get('isMeta') and '"tool_result"' not in l
+            m = d.get('message') or {}
+            if m.get('usage'):
+                count(r, m.get('id') or d.get('requestId'), m['usage'], iso(d.get('timestamp')) or 0)
+            r['branch'] = d.get('gitBranch') or r.get('branch')
+            r['model'] = m.get('model') or r.get('model')
+            r['effort'] = d.get('effort') or r.get('effort')
+            r['entry'] = d.get('entrypoint') or r.get('entry')
+            for b in m.get('content') if isinstance(m.get('content'), list) else []:
+                if not (isinstance(b, dict) and b.get('type') == 'tool_use'):
                     continue
-                m = d.get('message') or {}
-                if m.get('usage'):
-                    k = m.get('id') or d.get('requestId')
-                    usage[k], when[k] = m['usage'], iso(d.get('timestamp'))
-                r['branch'] = d.get('gitBranch') or r.get('branch')
-                r['model'] = m.get('model') or r.get('model')
-                r['effort'] = d.get('effort') or r.get('effort')
-                r['entry'] = d.get('entrypoint') or r.get('entry')
-                for b in m.get('content') if isinstance(m.get('content'), list) else []:
-                    if not (isinstance(b, dict) and b.get('type') == 'tool_use'):
-                        continue
-                    tools[b.get('name')] = tools.get(b.get('name'), 0) + 1
-                    cmd = str((b.get('input') or {}).get('command', '')) if isinstance(b.get('input'), dict) else ''
-                    if 'codex' in cmd and ' exec' in cmd:
-                        r['launches'].append({'ts': d.get('timestamp'), 'path': p, 'cmd': cmd[:600], 'title': b['input'].get('description'), 'bg': bool(b['input'].get('run_in_background'))})
-            elif '"type":"user"' in l and '"isMeta":true' not in l and '"tool_result"' not in l:
-                turns += 1
-            elif '"custom-title"' in l[:40] or '"ai-title"' in l[:40]:
-                d = load(l)
-                r['title'] = d.get('customTitle') or d.get('aiTitle') or r.get('title')
-    r['tokIn'] = sum(u.get('input_tokens', 0) + u.get('cache_creation_input_tokens', 0) + u.get('cache_read_input_tokens', 0) for u in usage.values())
-    r['tokOut'] = sum(u.get('output_tokens', 0) for u in usage.values())
-    r['cacheRead'] = sum(u.get('cache_read_input_tokens', 0) for u in usage.values())
-    r['cacheWrite'] = sum(u.get('cache_creation_input_tokens', 0) for u in usage.values())
-    # Thinking, a part of the output, where the API counts it apart: older journals and synthetic replies have no count.
-    think = [d.get('thinking_tokens') for u in usage.values() for d in [u.get('output_tokens_details')] if isinstance(d, dict)]
-    if any(isinstance(n, int) for n in think):
-        r['reasoning'] = sum(n for n in think if isinstance(n, int))
-    if usage:
-        last = usage[max(usage, key=lambda k: when.get(k) or 0)]
-        r['ctx'] = last.get('input_tokens', 0) + last.get('cache_read_input_tokens', 0) + last.get('cache_creation_input_tokens', 0)
+                tools[b.get('name')] = tools.get(b.get('name'), 0) + 1
+                cmd = str((b.get('input') or {}).get('command', '')) if isinstance(b.get('input'), dict) else ''
+                if 'codex' in cmd and ' exec' in cmd:
+                    r['launches'].append({'ts': d.get('timestamp'), 'path': p, 'cmd': cmd[:600], 'title': b['input'].get('description'), 'bg': bool(b['input'].get('run_in_background'))})
+        elif b'"type":"user"' in l and b'"isMeta":true' not in l and b'"tool_result"' not in l:
+            r['turns'] += 1
+        elif b'"custom-title"' in l[:40] or b'"ai-title"' in l[:40]:
+            d = load(l)
+            r['title'] = d.get('customTitle') or d.get('aiTitle') or r.get('title')
     r['tools'] = sorted(tools.items(), key=lambda x: -x[1])[:6]
-    r['series'] = series([(when.get(k), u.get('output_tokens', 0)) for k, u in usage.items()])
-    r['requests'], r['turns'] = len(usage), turns
+    r['series'] = go['pts'].get('v', [])
     r['meta'] = meta(p)
     # A subagent's journal with no line of its own chat is such a copy whole, and no agent of this chat.
-    r['copy'] = '/subagents/' in p and lent > 0 and not own
+    r['copy'] = '/subagents/' in p and go['lent'] > 0 and not go['own']
     # Remote Control leaves this file beside the journals of its chats, where it stays after they end.
     if os.path.exists(p[:-6] + '/ccr-tip.json'):
         r['entry'] = 'remote-control'
@@ -186,6 +211,25 @@ def claude(p, mt):
     if 'title' not in r and os.path.exists(p[:-6] + '/custom-title.json'):
         r['title'] = (side(p[:-6] + '/custom-title.json') or {}).get('customTitle')
     return r
+
+def count(r, reply, u, t):
+    # A reply comes in several lines, one after another, each with its counts so far: the next one of the same reply
+    # adds only what is new. Thinking is a part of the output, where the API counts it apart: older journals and
+    # synthetic replies have no count.
+    think = (u.get('output_tokens_details') or {}).get('thinking_tokens')
+    read, wrote = u.get('cache_read_input_tokens', 0), u.get('cache_creation_input_tokens', 0)
+    new, go = [u.get('input_tokens', 0) + wrote + read, u.get('output_tokens', 0), read, wrote, think or 0], r['go']
+    was = go['reply'][1] if go['reply'][0] == reply else [0] * 5
+    r['requests'] += go['reply'][0] != reply
+    go['reply'] = [reply, new]
+    for k, n, w in zip(('tokIn', 'tokOut', 'cacheRead', 'cacheWrite'), new, was):
+        r[k] += n - w
+    if isinstance(think, int):
+        r['reasoning'] = r.get('reasoning', 0) + new[4] - was[4]
+    plot(go['pts'], t, new[1] - was[1])
+    # The context is the newest reply's input.
+    if t >= go['at']:
+        go['at'], r['ctx'] = t, new[0]
 
 def side(p):
     try:
@@ -377,17 +421,19 @@ if mode == 'ended':
             began = max(began, d['startedAt'] / 1000)
     for p in journals:
         # A fork's journal opens with the lines of the chat it came from: that chat's commands are not this one's.
-        mine = '"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')) + '"'
-        for l in open(p, encoding='utf-8', errors='replace'):
-            if '"sessionId":"' in l and mine not in l:
+        mine = b'"sessionId":"' + os.path.basename(p.split('/subagents/')[0].replace('.jsonl', '')).encode() + b'"'
+        for l in open(p, 'rb', 1 << 20):
+            if b'"sessionId":"' in l and mine not in l:
                 continue
-            if began and p == extra[0] and '"timestamp":"' in l[-4000:] + l[:4000]:
-                m = re.search(r'"timestamp":"([^"]+)"', l[:4000]) or re.search(r'"timestamp":"([^"]+)"', l[-4000:])
-                if m and (iso(m.group(1)) or began) < began:
-                    quit = m.group(1)
-            if '"name":"Bash"' in l and '"type":"assistant"' in l:
-                asked.update((i, l) for i in re.findall(r'"id":"([^"]+)"', l))
-            if ('"run_in_background":true' in l or '"name":"Monitor"' in l or '"name":"TaskStop"' in l) and '"type":"assistant"' in l:
+            if began and p == extra[0] and b'"timestamp":"' in l[-4000:] + l[:4000]:
+                m = re.search(rb'"timestamp":"([^"]+)"', l[:4000]) or re.search(rb'"timestamp":"([^"]+)"', l[-4000:])
+                if m and (iso(m.group(1).decode()) or began) < began:
+                    quit = m.group(1).decode()
+            # A user line, which a tool's result may make megabytes long, is not looked through for what only a reply has.
+            reply = b'"type":"user"' not in l[:400] and b'"type":"assistant"' in l
+            if reply and b'"name":"Bash"' in l:
+                asked.update((i.decode(), l) for i in re.findall(rb'"id":"([^"]+)"', l))
+            if reply and (b'"run_in_background":true' in l or b'"name":"Monitor"' in l or b'"name":"TaskStop"' in l):
                 d = load(l)
                 for b in (d.get('message') or {}).get('content') or []:
                     if not (isinstance(b, dict) and b.get('type') == 'tool_use' and isinstance(b.get('input'), dict)):
@@ -399,7 +445,7 @@ if mode == 'ended':
                         bg.append(dict(ran(b, d.get('timestamp')), timeout=min(int(i.get('timeout_ms') or 300000), 1800000)))
                     elif b.get('name') == 'TaskStop' and i.get('task_id'):
                         stops[i['task_id']] = d.get('timestamp')
-            if '"backgroundTaskId"' in l and '"type":"user"' in l:
+            if b'"backgroundTaskId"' in l and b'"type":"user"' in l:
                 d = load(l)
                 res = d.get('toolUseResult')
                 content = (d.get('message') or {}).get('content')
@@ -409,9 +455,9 @@ if mode == 'ended':
                         c = load(asked.get(u, '{}')) if all(x['id'] != u for x in bg) else {}
                         bg += [ran(x, c.get('timestamp')) for x in (c.get('message') or {}).get('content') or []
                                if isinstance(x, dict) and x.get('id') == u and (x.get('input') or {}).get('command')]
-            if '<task-notification>' not in l or '"type":"assistant"' in l:
+            if reply or b'<task-notification>' not in l:
                 continue
-            for n in re.findall(r'<task-notification>(.*?)</task-notification>', l):
+            for n in re.findall(r'<task-notification>(.*?)</task-notification>', l.decode('utf-8', 'replace')):
                 u, st = re.search(r'<tool-use-id>(\w+)<', n), re.search(r'<status>(\w+)<', n)
                 if u and st:
                     done[u.group(1)] = st.group(1)
@@ -424,7 +470,7 @@ if mode == 'ended':
             done[b['id']], at[b['id']] = 'killed', quit or b['ts']
     # And each journal read whole: the hooks count a session's tokens only from its process's start, so a resumed chat
     # would show what it spent since then; the journal holds them all.
-    recs = [r for r in (claude(p, os.stat(p).st_mtime) for p in journals) if not r['copy']]
+    recs = [r for r in (parse(p, os.stat(p), claude) for p in journals) if not r['copy']]
     print(json.dumps({'done': done, 'at': at, 'bg': bg, 'recs': recs}))
     sys.exit()
 
@@ -523,8 +569,14 @@ if mode == 'all':
         add = stats(add)
         cl.update(add)
         add = parents(add, desk, spawned)
-    for p, st in cl.items():
-        r = withDesk(parse(p, st, claude), desk)
+    # The least left to read first, so a journal of gigabytes met for the first time holds no other up.
+    rows = {p: parse(p, cl[p], claude) for p in sorted(cl, key=lambda p: cl[p].st_size - (cache.get(p) or {}).get('at', 0))}
+    # A long journal gone quiet is carried along for a day as it was read, or its chat's next word would cost reading it
+    # all again. So is one copied whole into a fork, which is no row.
+    out['kept'] = [r for p, r in {**cache, **rows}.items() if '/.codex/sessions/' not in p and now - r.get('mtime', 0) / 1000 < 86400
+                   and (r.get('copy') or p not in rows and r.get('size', 0) > 1 << 26)]
+    for p in cl:
+        r = withDesk(rows[p], desk)
         sid = os.path.basename(p)[:-6]
         r['live'] = sid in held
         if r['live']:

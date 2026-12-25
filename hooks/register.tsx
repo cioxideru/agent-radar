@@ -11,14 +11,15 @@ type $ = EngineInterface
 // live session, by its id; repos: the repository of each listed folder that is a git worktree.
 // records: what Desktop's records say, which the next scan need not read again; it stays with this chat, out of the store.
 // spawned: each chat another chat's shell started → [that chat, when last seen alive, when the shell that started it
-// began], kept a day by the scans.
-type Scan = { codex: Rec[]; claude: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
+// began], kept a day by the scans. kept: long journals gone quiet, as read, so they are read on when they grow again.
+type Scan = { codex: Rec[]; claude: Rec[]; kept?: Rec[]; title?: string; dirs?: string[]; watch?: string[]; titles?: Record<string, string>; repos?: Record<string, string>; spawned?: Record<string, [string, number, (number | null)?]>; records?: unknown }
 // The machine-wide scan both tabs draw from, as it lies in the shared store. `v` tells this shape: a chat still on an
 // older mod writes none, a newer one another number, and each scans for itself rather than read the other's.
 type Shared = { v: number; at: number; mins: number; s: Scan }
-const SCHEMA = 6
+const SCHEMA = 7
 type Rec = {
-  path: string; mtime: number; size?: number; tokIn: number; tokOut: number; cwd?: string; t0?: string
+  // more: the scan's time was up before this journal's end, so its counts are short and the next scan goes on.
+  path: string; mtime: number; size?: number; more?: boolean; tokIn: number; tokOut: number; cwd?: string; t0?: string
   model?: string; effort?: string; title?: string
   originator?: string; started?: number; done?: number
   // A subagent's record beside its journal; `parentAgentId` when another agent spawned it, not the session.
@@ -120,8 +121,10 @@ let sharing: Promise<Shared | undefined> | undefined
 let shared: Shared | undefined
 let owedSince = 0
 // How old the shared scan may be: 5 s while anything moves and the All tab or a change here asks for it, 10 s for an
-// All tab with nothing moving, a minute for a quiet session's title and children. Another chat's mark holds for 5 s.
-const AGE = { moving: 5e3, still: 10e3, quiet: 60e3, mark: 5e3 }
+// All tab with nothing moving, a minute for a quiet session's title and children. A mark left at a scan's start holds
+// until the scan is in, or for longer than a scan may take: one that failed is not followed by the next at once.
+const SCAN_MS = 30e3
+const AGE = { moving: 5e3, still: 10e3, quiet: 60e3, mark: 1.5 * SCAN_MS }
 // The 3 s clock's beats; a session with its Finished rows on looks up the sessions it started once a minute.
 let beat = 0
 let kinBeat = -Infinity
@@ -143,7 +146,9 @@ let records: unknown
 let seen = new Map<string, string>()
 // The status line last sent; '' so the first poll of a load clears what the one before left.
 let lastStatus: string | undefined = ''
-// Whether this load has looked in its journal for background Codex runs that ended while no hook was listening.
+// This load's look in its journal for background Codex runs that ended while no hook was listening, and whether what
+// it found has been taken.
+let look: Promise<Past | undefined> | undefined
 let swept = false
 
 // Context fill: green under half, blue to 75%, yellow to 90%, red above.
@@ -229,20 +234,24 @@ export const BOOT = "import io,sys;b=sys.stdin.buffer.read();i=b.index(bytes(1))
 // Windows may have only the py launcher, or a python that is the Store's stub (it answers 9009): the first that runs
 // is kept for the load, for the system it was found on: a scan asked for before the system is known must not settle it.
 let python: { os: Os; exe: string[] } | undefined
-async function py($: $, args: string[], stdin = '{}') {
+// A run that fails or does not end in time brings nothing, and what called for it goes on without.
+async function py($: $, args: string[], stdin = '{}', timeoutMs = SCAN_MS) {
   const cache = os === 'mac' ? ['-X', `pycache_prefix=${home}/Library/Caches/agent-radar`] : []
   const [code, input] = os === 'win' ? [BOOT, SCAN_PY + '\0' + stdin] : [SCAN_PY, stdin]
   const tries = python?.os === os ? [python.exe] : os === 'win' ? [['python'], ['py', '-3']] : [['python3']]
   for (const [n, exe] of tries.entries()) {
-    const r = await $.process.run([...exe, '-I', '-S', ...cache, '-c', code, ...args], { timeoutMs: 20000, stdin: input })
-      .catch(err => (n < tries.length - 1 ? undefined : Promise.reject(err)))
+    const r = await $.process.run([...exe, '-I', '-S', ...cache, '-c', code, ...args], { timeoutMs, stdin: input }).catch(() => undefined)
     if (!r || (r.exitCode === 9009 && n < tries.length - 1)) continue
     if (r.exitCode !== 9009) python = { os, exe }
     return r.exitCode === 0 ? JSON.parse(r.stdout) : undefined
   }
 }
+// What a read brings, if it comes soon. The first look at gigabytes of journals takes a while, and a poll does not wait
+// it out: the rest it draws needs no scan. A later beat takes it.
+const inTime = <T,>($: $, read: Promise<T>) => Promise.race([read, $.clock.sleep(1500).then(() => undefined)])
 // 'codex:<id>' adds the Desktop sessions that session started. `last`, the previous scan, goes in on stdin: a journal
-// unchanged since (same mtime and size) is taken from it unread, and so is a Desktop record by the `records` kept here.
+// unchanged since (same mtime and size) is taken from it unread, one that grew is read on from where that scan stopped,
+// and a Desktop record is taken by the `records` kept here.
 // A scan that found this session's folder to be a worktree names its project, for the rows this session adds itself.
 const learnHere = (s: Scan) => void (s.repos?.[root] && (here = projectIn(s, root)))
 async function scan($: $, mode: string, mins: number, extra: string[], last?: Scan): Promise<Scan> {
@@ -331,15 +340,14 @@ async function pollProject($: $) {
   const { claude, title } = lastProj
   if (title && title !== list.find(a => a.id === 'main')?.title) await upsert($, 'main', { title })
   // Once a load: what this session's journal says ended while no hook was listening (a resume, a reload), and the
-  // background commands it ran before.
-  const past = swept ? undefined : ((await py($, ['ended', '0', journalOf(root, me)])) as Past | undefined)
-  swept = true
-  if (past) await update($, shells, l => pastShells(l, past))
+  // background commands it ran before. The journal is read whole for it, so it has longer than a scan.
+  const past = swept ? undefined : await inTime($, (look ??= py($, ['ended', '0', journalOf(root, me)], JSON.stringify(rec?.s ?? {}), 6 * SCAN_MS)))
+  if (past) (swept = true), await update($, shells, l => pastShells(l, past))
   // Finished rows reach further back than the shared window: its own scan, once a minute while they are on.
   const view = await read($, viewA)
   if (view.showDone && view.scope === 'proj' && beat - kinBeat >= REFRESH_BEATS) {
     kinBeat = beat
-    kin = (await scan($, 'codex:' + me, PROJ_MIN, [], { codex: [], claude: kin, spawned: rec?.s.spawned ?? shared?.s.spawned })).claude
+    kin = (await scan($, 'codex:' + me, PROJ_MIN, [], { codex: [], claude: kin, kept: rec?.s.kept, spawned: rec?.s.spawned })).claude
   }
   const inScan = new Set(claude.map(r => r.path))
   const quiet = view.showDone ? kin.filter(r => !inScan.has(r.path)) : []
@@ -389,7 +397,7 @@ export function ownScan(s: Scan, me: string, own: Map<string, Rec>, extra: strin
   const byPath = new Map(s.codex.map(r => [r.path, r]))
   for (const r of own.values()) {
     const was = byPath.get(r.path)
-    if (!was || r.mtime >= was.mtime) byPath.set(r.path, { ...r, launch: r.launch ?? was?.launch })
+    if (!was || (r.mtime >= was.mtime && !r.more)) byPath.set(r.path, { ...r, launch: r.launch ?? was?.launch })
   }
   const all = [...byPath.values()]
   const byThread = new Map(all.map(r => [r.id, r]))
@@ -477,7 +485,8 @@ export function withJournal(cur: Agent[], recs: JournalRec[], me: string): Agent
 }
 
 const statsOf = (r: Rec): Stats => ({
-  requests: r.requests, turns: r.turns, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, thinkShare: thinkShare(r), ctx: r.ctx,
+  // The context is the last reply's, which a journal not read to its end has yet to tell.
+  requests: r.requests, turns: r.turns, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, reasoning: r.reasoning, thinkShare: thinkShare(r), ctx: r.more ? undefined : r.ctx,
   ctxWindow: r.ctxWindow, limitPct: r.limitPct, limitWindow: r.limitWindow, branch: r.branch, tools: r.tools, series: r.series,
   lastAt: r.mtime,
 })
@@ -615,17 +624,18 @@ export function fromScan(s: Scan, now: number): Agent[] {
 }
 
 // Every chat draws from one machine-wide scan in the shared store, so its cost does not grow with the chats. No chat
-// leads: whoever finds it older than `age` makes the next, leaving a mark the others honor for a moment. It is best
-// effort (the store has no write-if-unchanged): a race costs a second scan, and a chat gone mid-scan a few seconds.
+// leads: whoever finds it older than `age` makes the next, leaving a mark the others honor until it is in. It is best
+// effort: a race costs a second scan, and a chat gone mid-scan the time its mark holds. A record with journals not read
+// to their ends is due again in seconds, whatever the age asked for.
 async function takeShared($: $, age: number, mins: number) {
   const now = await $.clock.now()
-  const old = (r?: Shared) => !r || r.mins < mins || Math.abs(now - r.at) >= age
+  const old = (r?: Shared) => !r || r.mins < mins || Math.abs(now - r.at) >= ([...r.s.claude, ...r.s.codex].some(x => x.more) ? AGE.moving : age)
   if (!old(shared)) return shared
   const kept = (await $.store.get('allScan').catch(() => undefined)) as Shared | undefined
   if (kept?.v === SCHEMA) shared = kept
   if (!old(shared)) return shared
   const mark = await $.store.get('scanning').catch(() => undefined)
-  if (typeof mark === 'number' && Math.abs(now - mark) < AGE.mark) return shared
+  if (typeof mark === 'number' && mark > (shared?.at ?? 0) && Math.abs(now - mark) < AGE.mark) return shared
   await $.store.set('scanning', now).catch(() => {})
   const s = await scan($, 'all', mins, [], shared?.s)
   // A scan that failed has no folders, and leaves the record as it was.
@@ -644,7 +654,7 @@ async function pollAll($: $, soon?: boolean) {
   const now = await $.clock.now()
   const moving = !!shared && [...shared.s.claude, ...shared.s.codex].some(r => now - r.mtime < 60e3)
   const age = all ? (moving ? AGE.moving : AGE.still) : soon ? AGE.moving : AGE.quiet
-  const rec = await (sharing ?? (sharing = takeShared($, age, all && view.showDone ? 120 : ACTIVE_MIN).finally(() => { sharing = undefined })))
+  const rec = (await inTime($, (sharing ??= takeShared($, age, all && view.showDone ? 120 : ACTIVE_MIN).finally(() => { sharing = undefined })))) ?? shared
   if (!all || !rec) return rec
   const rows = fromScan(rec.s, now)
   if (!same(rows, await read($, others))) await update($, others, () => rows)

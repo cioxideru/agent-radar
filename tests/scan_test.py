@@ -1,6 +1,6 @@
 """Self-check of scan.py on fictional journals in a temporary home: quiet parents are read for their active children
 (a session for its subagent, an agent for a nested one, a Codex thread for its child), a chat Remote Control holds
-open stays listed while alive, the cache on stdin spares unchanged journals, a user line quoting an assistant line is still a turn, 'only' reads the rollouts it is given and the threads above them and nothing else, every live session's Desktop title comes with the scan of all, a session's own scan finds what it started, a Desktop record unchanged is not read again, a thread's name is its last, a git worktree anywhere names its repository, a session's thinking tokens are summed where its replies count them, a load's look back returns each journal read whole, and a chat another chat's shell started hangs under that chat by their processes, a day past its end too. Run: python3 -I tests/scan_test.py"""
+open stays listed while alive, the cache on stdin spares unchanged journals, one that grew is read on from where the last scan stopped and one its time was not enough for over several, a user line quoting an assistant line is still a turn, 'only' reads the rollouts it is given and the threads above them and nothing else, every live session's Desktop title comes with the scan of all, a session's own scan finds what it started, a Desktop record unchanged is not read again, a thread's name is its last, a git worktree anywhere names its repository, a session's thinking tokens are summed where its replies count them, a load's look back returns each journal read whole, and a chat another chat's shell started hangs under that chat by their processes, a day past its end too. Run: python3 -I tests/scan_test.py"""
 import json, os, subprocess, sys, tempfile, time, datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -8,15 +8,19 @@ now = time.time()
 OLD, FRESH = now - 40 * 60, now - 30
 
 
-def write(path, lines, mtime):
+def text(lines):
+    return ''.join(json.dumps(l, separators=(',', ':')) + '\n' for l in lines)
+
+
+def write(path, lines, mtime, mode='w'):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w') as f:
-        f.write(''.join(json.dumps(l, separators=(',', ':')) + '\n' for l in lines))
+    with open(path, mode) as f:
+        f.write(lines if isinstance(lines, str) else text(lines))
     os.utime(path, (mtime, mtime))
 
 
-def scan(home, *args, stdin='{}', cwd=None):
-    r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'scan.py'), *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming'}, cwd=cwd)
+def scan(home, *args, stdin='{}', cwd=None, script=os.path.join(ROOT, 'scan.py')):
+    r = subprocess.run([sys.executable, '-I', script, *args], input=stdin, capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'HOME': home, 'USERPROFILE': home, 'APPDATA': home + '/AppData/Roaming'}, cwd=cwd)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -114,6 +118,53 @@ with tempfile.TemporaryDirectory() as home:
     assert again['S1.jsonl']['title'] == 'CACHED', again['S1.jsonl']
     assert again['agent-a2.jsonl']['requests'] == 1 and 'title' not in again['agent-a2.jsonl'], again['agent-a2.jsonl']
 
+    # A journal that grew is read on from where the last scan stopped, not anew: what that scan made of it stays. A reply
+    # written in two parts, a scan between them, counts once with its last counts; a line still being written waits.
+    row = lambda o, name: next((r for k in ('claude', 'codex') for r in o[k] if r['path'].endswith(name)), None)
+    part = lambda out: thought('g1', out, out // 2)
+    write(P + 'G1.jsonl', [user, part(4)], FRESH)
+    first = scan(home, 'all', '15')
+    row(first, '/G1.jsonl')['title'] = 'READ BEFORE'
+    tail = text([thought('g2', 5, 1)])
+    write(P + 'G1.jsonl', text([part(10), user]) + tail[:50], FRESH + 1, 'a')
+    then = scan(home, 'all', '15', stdin=json.dumps(first))
+    g = row(then, '/G1.jsonl')
+    assert (g['title'], g['tokIn'], g['tokOut'], g['reasoning'], g['requests'], g['turns']) == ('READ BEFORE', 10, 10, 5, 1, 2), g
+    write(P + 'G1.jsonl', tail[50:], FRESH + 2, 'a')
+    g = row(scan(home, 'all', '15', stdin=json.dumps(then)), '/G1.jsonl')
+    assert (g['title'], g['tokIn'], g['tokOut'], g['requests'], sum(g['series'])) == ('READ BEFORE', 20, 15, 2, 15), g
+    # One cut short or replaced is another journal: read anew.
+    write(P + 'G1.jsonl', [user], FRESH + 3)
+    g = row(scan(home, 'all', '15', stdin=json.dumps(then)), '/G1.jsonl')
+    assert 'title' not in g and (g['requests'], g['turns']) == (0, 1), g
+    os.remove(P + 'G1.jsonl')
+
+    # A scan whose time is up leaves each journal where it got to, a megabyte in at least, and the next goes on: in the
+    # end as if read whole. A long one gone quiet is no row, but is kept as read, and goes on when its chat does.
+    code = open(os.path.join(ROOT, 'scan.py'), encoding='utf-8').read()
+    assert 'now + 12' in code and '1 << 26' in code
+    open(home + '/hurried.py', 'w', encoding='utf-8').write(code.replace('now + 12', 'now').replace('1 << 26', '1 << 20'))
+    hurried = lambda o: scan(home, 'all', '15', stdin=json.dumps(o), script=home + '/hurried.py')
+    count = {'timestamp': iso(FRESH), 'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': 90, 'output_tokens': 30}}}}
+    write(P + 'B1.jsonl', [user] + [thought('b%d' % i, 3, 1) for i in range(12000)], FRESH)
+    write(C + 'rollout-2026-10-16T10-09-00-B2.jsonl', [meta('B2', t=FRESH), turn] + [count] * 9000, FRESH)
+    whole, cut, parts = scan(home, 'all', '15'), {}, []
+    while not parts or parts[-1]:
+        cut = hurried(cut)
+        parts.append([r['path'][-8:-6] for k in ('codex', 'claude') for r in cut[k] if r.get('more')])
+    assert parts[0] == ['B2', 'B1'] and len(parts) > 2, parts
+    assert row(cut, '/B1.jsonl') == row(whole, '/B1.jsonl') and row(cut, '-B2.jsonl') == row(whole, '-B2.jsonl'), (row(cut, '/B1.jsonl'), row(whole, '/B1.jsonl'))
+    assert row(whole, '/B1.jsonl')['tokOut'] == 36000 and row(whole, '-B2.jsonl')['requests'] == 9000
+    os.utime(P + 'B1.jsonl', (OLD, OLD))
+    quiet = hurried(cut)
+    assert not row(quiet, '/B1.jsonl') and [r['path'][-8:] for r in quiet['kept'] if not r['copy']] == ['B1.jsonl'], quiet['kept']
+    quiet['kept'][0]['title'] = 'READ BEFORE'
+    write(P + 'B1.jsonl', [user], FRESH + 1, 'a')
+    b = row(hurried(quiet), '/B1.jsonl')
+    assert (b['title'], b['tokOut'], b['turns']) == ('READ BEFORE', 36000, 2), b
+    os.remove(P + 'B1.jsonl')
+    os.remove(C + 'rollout-2026-10-16T10-09-00-B2.jsonl')
+
     # 'only': the rollouts named, the threads above them, no journals and no Desktop records.
     one = scan(home, 'only', '5', C + 'rollout-2026-10-16T10-05-00-T2.jsonl')
     assert {r['id'] for r in one['codex']} == {'T1', 'T2'} and one['claude'] == [], one
@@ -166,7 +217,8 @@ with tempfile.TemporaryDirectory() as home:
     # A chat another chat's shell started: its process descends from that chat's, through what ran in the shell. Listed
     # while its process lives however quiet, its starter with it, at work as its record says; kept under the starter
     # once it ends, by the links the next scan is given, for a day; and found by the starter's own scan.
-    tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); print(c.pid, flush=True); time.sleep(60)'],
+    born = time.time()
+    tree = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]); print(c.pid, flush=True); time.sleep(600)'],
                             stdout=subprocess.PIPE, text=True)
     kid = int(tree.stdout.readline())
     try:
@@ -180,7 +232,7 @@ with tempfile.TemporaryDirectory() as home:
         assert rows['L0.jsonl']['by'] is None and not rows['L0.jsonl']['busy'], sorted(rows)
         assert list(run['spawned']) == ['L1'] and run['spawned']['L1'][0] == 'L0', run['spawned']
         # Its process lives, and the link tells when the process right under the starter began: the Bash call's shell.
-        assert rows['L1.jsonl']['up'] and rows['L0.jsonl']['up'] and abs(rows['L1.jsonl']['shellAt'] - now) < 30, rows['L1.jsonl']
+        assert rows['L1.jsonl']['up'] and rows['L0.jsonl']['up'] and abs(rows['L1.jsonl']['shellAt'] - born) < 30, rows['L1.jsonl']
         assert run['spawned']['L1'][2] == rows['L1.jsonl']['shellAt']
         # A record left by a killed chat whose process id went to another process: it began at another time, so
         # it is no chat's; one that names its true start is.
@@ -215,6 +267,8 @@ with tempfile.TemporaryDirectory() as home:
     write(P + 'F1/subagents/agent-c2.jsonl', [ours(user, timestamp=iso(FRESH - 5))], FRESH)
     fork = {r['path'].split('-x-Proj/')[1]: r for r in scan(home, 'all', '15')['claude'] if '/F1' in r['path']}
     assert sorted(fork) == ['F1.jsonl', 'F1/subagents/agent-c2.jsonl'], sorted(fork)
+    # The copy is remembered as one, so the next scan need not read it to know.
+    assert [r['path'].split('/')[-1] for r in scan(home, 'all', '15')['kept']] == ['agent-c1.jsonl']
     f = fork['F1.jsonl']
     assert (f['t0'], f['tokIn'], f['tokOut'], f['requests'], f['turns'], f['cwd']) == (iso(FRESH - 20), 3, 2, 1, 1, '/x/Proj'), f
     assert [r['path'].split('/')[-1] for r in scan(home, 'ended', '0', P + 'F1.jsonl')['recs']] == ['F1.jsonl', 'agent-c2.jsonl']
